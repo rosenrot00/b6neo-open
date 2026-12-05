@@ -1,0 +1,12 @@
+/.cache/
+/analysis/
+/captures/
+/firmware/src/build/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.bin
+*.elf
+*.map
+*.i64
+*.log

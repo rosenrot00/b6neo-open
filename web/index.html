@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>B6neo Open</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <h1>B6neo Open</h1>
+        <span id="device-version" class="version" hidden></span>
+      </div>
+      <div class="connection">
+        <span id="connection" class="connection-state" role="status"><span class="dot" aria-hidden="true"></span><span id="connection-label">Disconnected</span></span>
+        <button type="button" class="quiet" id="open-firmware">Firmware</button>
+        <button type="button" class="primary" id="connect">Connect USB</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <div id="connection-note" class="banner" role="status" hidden></div>
+    <div class="tabs" role="tablist" aria-label="Charger">
+      <button type="button" role="tab" id="tab-program" aria-controls="view-program" aria-selected="false" tabindex="-1">Program</button>
+      <button type="button" role="tab" id="tab-activity" aria-controls="view-activity" aria-selected="true">Activity</button>
+      <button type="button" role="tab" id="tab-cells" aria-controls="view-cells" aria-selected="false" tabindex="-1">Cells</button>
+    </div>
+    <section role="tabpanel" id="view-program" aria-labelledby="tab-program" hidden>
+      <div class="page-heading"><h2>Program</h2></div>
+      <div class="workspace">
+        <form class="card program" id="program-form" novalidate>
+          <fieldset id="program-settings">
+            <legend class="sr-only">Program settings</legend>
+            <div class="setting">
+              <label for="chemistry">Battery type</label>
+              <div class="setting-control"><select id="chemistry" name="chemistry"></select></div>
+            </div>
+            <div class="setting" id="series-setting">
+              <label for="series">Cells</label>
+              <div class="setting-control"><select id="series" name="cells"></select></div>
+            </div>
+            <div class="setting" id="mode-setting">
+              <label for="mode">Mode</label>
+              <div class="setting-control"><select id="mode" name="mode"></select></div>
+            </div>
+            <div id="number-settings"></div>
+          </fieldset>
+        </form>
+        <template id="number-setting">
+          <div class="setting">
+            <label><span data-label></span><small data-range></small></label>
+            <div class="setting-control">
+              <div class="stepper">
+                <button type="button" data-step="down">−</button>
+                <div class="numeric"><input type="number" inputmode="decimal" required><span data-unit></span></div>
+                <button type="button" data-step="up">+</button>
+              </div>
+              <button type="button" class="quiet reset-button" data-reset-for="" hidden>Reset</button>
+            </div>
+          </div>
+        </template>
+        <aside class="card side-card">
+          <h3>Selected program</h3>
+          <p class="program-name" id="setup-name">—</p>
+          <dl class="program-facts" id="setup-facts"></dl>
+          <p class="hint" id="setup-hint">Settings are sent to the B6neo when you press Start.</p>
+          <button type="button" class="secondary wide" data-view="activity">Go to Activity <span aria-hidden="true">→</span></button>
+        </aside>
+      </div>
+    </section>
+    <section role="tabpanel" id="view-activity" aria-labelledby="tab-activity">
+      <div class="page-heading"><h2>Activity</h2></div>
+      <div class="workspace activity-layout">
+        <div class="monitor">
+          <section class="card activity" aria-label="Live measurements">
+            <div class="activity-bar" id="activity-bar">
+              <span id="operation" class="status" role="status"><span class="dot" aria-hidden="true"></span><span id="operation-label">Disconnected</span></span>
+              <span id="live-program" class="live-program" hidden></span>
+            </div>
+            <div class="activity-values">
+              <div class="input-side">
+                <span class="metric-label">Input</span>
+                <div class="reading"><strong id="input">—</strong><span>V</span></div>
+                <dl class="details"><div><dt>Device temperature</dt><dd id="temperature">—</dd></div></dl>
+              </div>
+              <div class="output-side" id="output-side">
+                <div class="battery-symbol" id="battery-level" role="img" aria-label="Battery level unavailable">--%</div>
+                <div class="output-values">
+                  <span class="metric-label" id="output-voltage-label">Battery voltage</span>
+                  <div class="reading"><strong id="pack">—</strong><span>V</span></div>
+                  <dl class="details">
+                    <div><dt id="output-current-label">Battery current</dt><dd><strong id="current">—</strong> A</dd><span id="flow-label" class="flow-label" hidden></span></div>
+                    <div id="capacity-row"><dt>Capacity</dt><dd id="capacity">—</dd></div>
+                    <div><dt>Elapsed</dt><dd id="elapsed">—</dd></div>
+                  </dl>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="card voltage-history" aria-labelledby="chart-title">
+            <div class="bar chart-head">
+              <h3 id="chart-title">Voltage history</h3>
+              <div class="chart-actions">
+                <button type="button" class="secondary" id="record" aria-pressed="false" disabled><span class="record-mark" aria-hidden="true"></span><span id="record-label">Record</span></button>
+                <button type="button" class="secondary" id="save-csv" disabled>Save CSV</button>
+              </div>
+            </div>
+            <div class="chart-controls">
+              <div class="segmented-buttons" role="group" aria-label="Voltage series">
+                <button type="button" id="show-pack" aria-pressed="true">Battery</button>
+                <button type="button" id="show-cells" aria-pressed="false">Cells</button>
+                <button type="button" id="show-input" aria-pressed="false">Input</button>
+              </div>
+              <button type="button" class="quiet" id="chart-source" hidden></button>
+            </div>
+            <div class="plot">
+              <canvas id="voltage-chart" role="img" aria-label="Voltage in volts over time"></canvas>
+              <p id="chart-empty" class="plot-empty">Connect over USB to view voltage history.</p>
+            </div>
+            <div class="chart-footer">
+              <div id="chart-legend" class="chart-legend" aria-label="Chart legend"></div>
+              <span id="chart-time" hidden></span>
+            </div>
+            <p class="capture-status" id="capture-status" hidden></p>
+          </section>
+        </div>
+        <aside class="card side-card" aria-labelledby="activity-program-title">
+          <div class="bar">
+            <h3 id="activity-program-title">Selected program</h3>
+            <button type="button" class="quiet" data-view="program" id="edit-program">Edit</button>
+          </div>
+          <p class="program-name" id="activity-name">—</p>
+          <dl class="program-facts" id="activity-facts"></dl>
+          <div class="actions" id="program-actions">
+            <button type="submit" form="program-form" class="start wide" id="start" disabled>Start</button>
+            <button type="button" class="stop wide" id="stop" hidden disabled>Stop</button>
+          </div>
+          <p class="feedback" id="activity-setup-hint" hidden></p>
+          <p class="feedback" id="feedback" role="status" hidden></p>
+        </aside>
+      </div>
+    </section>
+    <section role="tabpanel" id="view-cells" aria-labelledby="tab-cells" hidden>
+      <div class="page-heading"><h2>Cells</h2></div>
+      <div class="workspace">
+        <section class="card cells-section" aria-labelledby="cells-title">
+          <div class="bar"><h3 id="cells-title">Cell voltages</h3><span id="cell-count" class="hint">—</span></div>
+          <div id="cell-values" class="cell-grid"></div>
+        </section>
+        <aside class="card side-card">
+          <h3>Cell comparison</h3>
+          <dl class="program-facts cell-facts">
+            <div><dt>Cell spread (ΔV)</dt><dd id="delta">—</dd></div>
+            <div><dt>Lowest cell</dt><dd id="cell-low">—</dd></div>
+            <div><dt>Highest cell</dt><dd id="cell-high">—</dd></div>
+            <div><dt>Pack resistance</dt><dd id="resistance">—</dd></div>
+          </dl>
+          <button type="button" class="primary wide" id="measure-ir" aria-describedby="ir-hint" disabled>Measure IR</button>
+          <p class="hint ir-hint" id="ir-hint" hidden></p>
+          <p class="feedback" id="ir-feedback" role="status" hidden></p>
+          <button type="button" class="secondary wide cell-history" id="cell-history">View cell history <span aria-hidden="true">→</span></button>
+        </aside>
+      </div>
+    </section>
+  </main>
+  <dialog class="card firmware-dialog" id="firmware-dialog" aria-labelledby="firmware-title">
+    <div class="bar">
+      <h2 id="firmware-title">Firmware update</h2>
+      <button type="button" class="quiet" id="firmware-close" aria-label="Close firmware update">Close</button>
+    </div>
+    <p class="hint" id="firmware-help"></p>
+    <label class="firmware-file" for="firmware-file">Firmware file (.bin)
+      <input id="firmware-file" type="file" accept=".bin,application/octet-stream">
+    </label>
+    <p class="hint" id="firmware-file-info"></p>
+    <progress id="firmware-progress" max="100" value="0" aria-label="Firmware transfer" hidden></progress>
+    <p class="feedback firmware-status" id="firmware-status" role="status"></p>
+    <div class="firmware-actions">
+      <button type="button" class="secondary" id="firmware-wizard" hidden>Open Updating Wizard</button>
+      <button type="button" class="secondary" id="firmware-select-wizard">Select Wizard over USB</button>
+      <button type="button" class="primary" id="firmware-install" disabled>Install</button>
+    </div>
+  </dialog>
+</body>
+</html>
