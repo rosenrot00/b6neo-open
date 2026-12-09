@@ -1,5 +1,6 @@
 #include "settings_page.h"
 #include "menu_style.h"
+#include "../../firmware/firmware_version.h"
 
 #include <assert.h>
 #include <stddef.h>
@@ -71,7 +72,7 @@ static void test_vertical_layout(void)
     SettingsState state;
     settings_open(&state, 1u);
     assert(state.selected == SETTINGS_ROW_FACTORY_RESET);
-    assert(contains_text(&state, "System upgradeFactory resetFirmwarev7.00Program"));
+    assert(contains_text(&state, "System upgradeFactory resetFirmware" FIRMWARE_VERSION "Program"));
     assert(settings_hold_action(&state) == SETTINGS_FACTORY_RESET);
     assert(scroll_height > 0u && scroll_y + scroll_height == 109u);
     assert(list_rows == 5u && split_boxes == 0u);

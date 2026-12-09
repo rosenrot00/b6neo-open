@@ -1,9 +1,9 @@
 # B6neo Open
 
 B6neo Open is replacement firmware for the **SkyRC B6neo (SK-100198)**. Its
-three-button interface lets you set up charge, balance, discharge, storage and
-DC power programs directly on the charger. The display shows live current,
-transferred capacity, individual cell voltages and internal resistance.
+three-button interface supports charge, Balance Charge, Balance Only, discharge,
+storage and DC power programs. The display shows live current, transferred
+capacity, individual cell voltages and internal resistance.
 
 [Download firmware](https://github.com/rosenrot00/b6neo-open/releases/latest)\
 [Install](#install-b6neo-open)\
@@ -19,6 +19,10 @@ transferred capacity, individual cell voltages and internal resistance.
     </tr>
   </thead>
   <tbody>
+    <tr>
+      <td><a href="https://github.com/rosenrot00/b6neo-open/releases/tag/v7.01">v7.01</a></td>
+      <td>Balance Only with automatic cell detection, faster navigation during active programs, and persistent live current settings.</td>
+    </tr>
     <tr>
       <td><a href="https://github.com/rosenrot00/b6neo-open/releases/tag/v7.00">v7.00</a></td>
       <td>Initial release.</td>
@@ -59,8 +63,8 @@ disabled.
 The optional local dashboard controls B6neo Open over USB. Use it to configure
 programs, start or stop a run, monitor readings and save voltage traces as CSV.
 
-Once GitHub Pages is enabled for this repository, the hosted dashboard will
-be available at [rosenrot00.github.io/b6neo-open](https://rosenrot00.github.io/b6neo-open/).
+The hosted dashboard is available at
+[rosenrot00.github.io/b6neo-open](https://rosenrot00.github.io/b6neo-open/).
 
 For local use, serve the dashboard from the repository root and open
 [http://localhost:8000](http://localhost:8000/) in desktop Chrome or Edge.

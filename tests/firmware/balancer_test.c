@@ -40,20 +40,23 @@ int main(void)
 {
     test_discharge_duty();
     const uint16_t cell_mv[6] = {4190u, 4210u, 4180u, 4220u, 4195u, 4170u};
-    assert(balancer_lithium_duty_mask(LITHIUM_LIION, cell_mv, 6u, 4200u, false, 200u, 400, 10u) == 0u);
-    assert(balancer_lithium_duty_mask(LITHIUM_LIION, cell_mv, 6u, 4200u, false, 200u, 400, 11u) == 0x1Fu);
+    assert(balancer_lithium_step(LITHIUM_LIION, cell_mv, 6u, 4200u, false, 200u, 400, 10u).active_mask == 0u);
+    assert(balancer_lithium_step(LITHIUM_LIION, cell_mv, 6u, 4200u, false, 200u, 400, 11u).active_mask == 0x1Fu);
+    const ChargeBalanceOutput off_slice = balancer_lithium_step(
+        LITHIUM_LIION, cell_mv, 6u, 4200u, false, 200u, 400, 10u);
+    assert(off_slice.selected_mask == 0x1Fu && off_slice.active_mask == 0u);
     const uint16_t low_cells[6] = {3990u, 3999u, 3950u, 0u, 0u, 0u};
-    assert(balancer_lithium_duty_mask(LITHIUM_LIION, low_cells, 3u, 4200u, false, 200u, 400, 99u) == 0u);
+    assert(balancer_lithium_step(LITHIUM_LIION, low_cells, 3u, 4200u, false, 200u, 400, 99u).active_mask == 0u);
     const uint16_t storage_cells[6] = {3790u, 3804u, 3780u, 0u, 0u, 0u};
-    assert(balancer_lithium_duty_mask(LITHIUM_LIION, storage_cells, 3u, 3800u, true, 200u, 400, 99u) == 3u);
+    assert(balancer_lithium_step(LITHIUM_LIION, storage_cells, 3u, 3800u, true, 200u, 400, 99u).active_mask == 3u);
     const uint16_t life_cells[6] = {3500u, 3510u, 3540u};
-    assert(balancer_lithium_duty_mask(LITHIUM_LIFE, life_cells, 3u, 3650u,
-                                     false, 200u, 400, 99u) == 6u);
-    assert(balancer_lithium_duty_mask(LITHIUM_LIPO, life_cells, 3u, 4200u,
-                                     false, 200u, 400, 99u) == 0u);
+    assert(balancer_lithium_step(LITHIUM_LIFE, life_cells, 3u, 3650u,
+                                     false, 200u, 400, 99u).active_mask == 6u);
+    assert(balancer_lithium_step(LITHIUM_LIPO, life_cells, 3u, 4200u,
+                                     false, 200u, 400, 99u).active_mask == 0u);
     const uint16_t sodium_cells[6] = {3370u, 3380u, 3410u};
-    assert(balancer_lithium_duty_mask(LITHIUM_NAION, sodium_cells, 3u,
-                                     3450u, false, 200u, 400, 99u) == 6u);
+    assert(balancer_lithium_step(LITHIUM_NAION, sodium_cells, 3u,
+                                     3450u, false, 200u, 400, 99u).active_mask == 6u);
     puts("charge and discharge balancer duty and cell selection passed");
     return 0;
 }

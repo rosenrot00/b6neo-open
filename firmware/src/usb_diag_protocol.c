@@ -29,6 +29,9 @@ static void put_be(uint8_t *out, uint16_t value)
 static uint16_t get_be(const uint8_t *in)
 { return (uint16_t)((uint16_t)in[0] << 8 | in[1]); }
 
+enum { BALANCE_ONLY_PROGRAM = 6u, PROGRAM_FEATURE_BALANCE_ONLY = 1u,
+       PROGRAM_FEATURE_BALANCE_ONLY_ALL_CHEMISTRIES = 2u };
+
 static uint8_t program_code(const UsbDiagSnapshot *s)
 {
     if (s->chemistry == BATTERY_CHEM_PB) {
@@ -38,6 +41,7 @@ static uint8_t program_code(const UsbDiagSnapshot *s)
         return 0u;
     }
     switch (s->mode) {
+    case PROGRAM_MODE_BALANCE_ONLY: return BALANCE_ONLY_PROGRAM;
     case PROGRAM_MODE_CHARGE:
         return (s->chemistry <= BATTERY_CHEM_LIHV ||
                 s->chemistry == BATTERY_CHEM_NAION) ? 1u : 0u;
@@ -58,8 +62,13 @@ static bool decode_start(const uint8_t *body, UsbDiagControl *control)
     const uint8_t chemistry = body[1], program = body[3];
     if (chemistry >= BATTERY_CHEM_COUNT || body[2] == 0u ||
         body[14] > 1u || body[15] != 0u) return false;
+    const bool lithium = chemistry <= BATTERY_CHEM_LIHV || chemistry == BATTERY_CHEM_NAION;
     ProgramMode mode;
-    if (chemistry <= BATTERY_CHEM_LIHV || chemistry == BATTERY_CHEM_NAION) {
+    if (program == BALANCE_ONLY_PROGRAM) {
+        if (!lithium || body[2] < 2u || body[2] > 6u ||
+            get_be(body + 4) || get_be(body + 6) || get_be(body + 8)) return false;
+        mode = PROGRAM_MODE_BALANCE_ONLY;
+    } else if (lithium) {
         if (program >= sizeof(lithium_modes) / sizeof(lithium_modes[0]))
             return false;
         mode = lithium_modes[program];
@@ -462,6 +471,33 @@ UsbDiagResult usb_diag_handle(const uint8_t *request, size_t request_length,
         return make_response(command, body, sizeof body, response,
                              response_capacity, response_length);
     }
+    if (command == USB_DIAG_COMMAND_BALANCE_TRACE && len == 4u &&
+        snapshot->work_state != 1u) {
+        const uint16_t index = (uint16_t)(request[3] | request[4] << 8u);
+        const uint32_t total = snapshot->balance_trace ? snapshot->balance_trace_total : 0u;
+        const uint16_t count = total < USB_BALANCE_TRACE_CAPACITY ?
+            (uint16_t)total : USB_BALANCE_TRACE_CAPACITY;
+        const uint32_t dropped = total - count;
+        uint8_t body[28] = {1u};
+        put16(body + 1u, index);
+        put16(body + 3u, count);
+        put32(body + 5u, dropped);
+        if (index >= count)
+            return make_response(command, body, 9u, response,
+                                 response_capacity, response_length);
+        const UsbBalanceTraceSample *sample = snapshot->balance_trace +
+            (dropped + index) % USB_BALANCE_TRACE_CAPACITY;
+        for (unsigned cell = 0u; cell < 6u; ++cell)
+            put16(body + 9u + 2u * cell, sample->cell_mv[cell]);
+        put16(body + 21u, sample->average_ma);
+        body[23] = sample->pulse_mask;
+        body[24] = sample->selected_mask;
+        body[25] = sample->pulse_ms;
+        body[26] = sample->cycle_ms;
+        body[27] = sample->adc_ms;
+        return make_response(command, body, sizeof body, response,
+                             response_capacity, response_length);
+    }
     /* ChargerMaster's neo channel mask. This charger exposes channel A. */
     if (len < 3u || request[3] != 1u) return USB_DIAG_UNSUPPORTED;
     if (command == 0x55u && len == 3u) {
@@ -485,7 +521,9 @@ UsbDiagResult usb_diag_handle(const uint8_t *request, size_t request_length,
         uint8_t body[] = {1u, snapshot->work_state, snapshot->chemistry,
                           snapshot->cells, program_code(snapshot),
                           (uint8_t)(snapshot->charge_ma / 100u),
-                          (uint8_t)(snapshot->discharge_ma / 100u), 0u, 1u, 1u};
+                          (uint8_t)(snapshot->discharge_ma / 100u),
+                          PROGRAM_FEATURE_BALANCE_ONLY | PROGRAM_FEATURE_BALANCE_ONLY_ALL_CHEMISTRIES,
+                          1u, 1u};
         if (len == 7u)
             for (unsigned i = 4; i < 8; ++i)
                 if (request[i] != 0u) body[9] = 0u;

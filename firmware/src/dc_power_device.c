@@ -72,7 +72,7 @@ static bool supply_budget(const SourceStatus *pd, uint16_t input_mv, uint16_t ma
 ProgramRunResult run_dc_power(bool hardware_time, bool *watchdog_started,
     FanThermal *thermal, DcPowerSettings settings, uint8_t input_source,
     uint16_t min_input_mv, uint16_t max_input_power_w, const SourceStatusPdPort *pd_port,
-    ProgramRunUiStep ui_step, void *ui_context, ProgramRunReport *report)
+    const ProgramRunUi *ui, ProgramRunReport *report)
 {
     PowerStage stage = {0};
     ProgramRunResult result = PROGRAM_RUN_REJECTED;
@@ -168,13 +168,19 @@ ProgramRunResult run_dc_power(bool hardware_time, bool *watchdog_started,
     uint32_t low_feedback_since_ms = 0u;
     result = PROGRAM_RUN_FAULT;
     for (;;) {
-        uint32_t now = monotonic_ms();
-        if (program_enter_stop_requested(keys_raw_pressed()) || usb_program_stop_requested()) {
+        const uint8_t keys = keys_raw_pressed();
+        if (program_enter_stop_requested(keys) || usb_program_stop_requested()) {
             result = PROGRAM_RUN_STOPPED;
             break;
         }
-        if (now - last_sample_ms < DC_SAMPLE_INTERVAL_MS) continue;
-        if (now - last_sample_ms > DC_SAMPLE_DEADLINE_MS || !power_stage_check(&stage, now)) {
+        uint32_t now = monotonic_ms();
+        const uint32_t elapsed_ms = now - last_sample_ms;
+        if (elapsed_ms < DC_SAMPLE_INTERVAL_MS) {
+            if (program_run_poll_ui(ui, keys, now, DC_SAMPLE_INTERVAL_MS - elapsed_ms)) continue;
+            report->reason = RUN_REASON_DISPLAY;
+            break;
+        }
+        if (elapsed_ms > DC_SAMPLE_DEADLINE_MS || !power_stage_check(&stage, now)) {
             report->fault_code = CHARGER_FAULT_POWER_STAGE;
             break;
         }
@@ -246,8 +252,8 @@ ProgramRunResult run_dc_power(bool hardware_time, bool *watchdog_started,
             source = fresh;
         }
         uint16_t ignored_setpoint = 0u;
-        if (ui_step && !ui_step(ui_context, keys_raw_pressed(), &frame, now,
-                                0u, report, &ignored_setpoint)) {
+        if (ui && ui->update &&
+            !ui->update(ui->context, &frame, now, report, &ignored_setpoint)) {
             report->reason = RUN_REASON_DISPLAY;
             break;
         }

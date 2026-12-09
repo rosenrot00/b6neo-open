@@ -31,7 +31,9 @@ enum {
     TIMER0_CREP      = 0x40012C30u,
     TIMER0_CH0CV     = 0x40012C34u,
     TIMER0_CH1CV     = 0x40012C38u,
-    TIMER0_CCHP      = 0x40012C44u
+    TIMER0_CCHP      = 0x40012C44u,
+    BALANCE_B        = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 10u),
+    BALANCE_C        = (1u << 4u) | (1u << 5u)
 };
 
 #ifdef SAFE_IO_TEST
@@ -269,8 +271,9 @@ void board_idle_exit(void)
 static bool output_configured_low(uint32_t ctl, unsigned pin)
 { return ((ctl >> (4u * pin)) & 15u) == 2u; }
 
-static bool board_gates_and_balancers_low(uint32_t expected_mux,
-                                         uint32_t expected_input_gate)
+static bool board_gates_and_balancers_match(uint32_t expected_mux,
+                                           uint32_t expected_input_gate,
+                                           uint8_t bleed_mask)
 {
     const uint32_t b_off = (1u << 0u) | (1u << 1u) | (1u << 2u) |
                            PB4_IDLE_MASK | (1u << 5u) | (1u << 10u);
@@ -278,8 +281,8 @@ static bool board_gates_and_balancers_low(uint32_t expected_mux,
                            (1u << 4u) | (1u << 5u);
     if ((read32(RCU_APB2EN) & ((1u << 3u) | (1u << 4u) |
                                (1u << 11u))) != 0x818u) return false;
-    if ((read32(GPIOB_OCTL) & b_off) != expected_input_gate ||
-        (read32(GPIOC_OCTL) & c_off) != expected_mux) return false;
+    if ((read32(GPIOB_OCTL) & b_off) != (expected_input_gate | balance_port_b(bleed_mask)) ||
+        (read32(GPIOC_OCTL) & c_off) != (expected_mux | balance_port_c(bleed_mask))) return false;
     const uint32_t b_ctl0 = read32(GPIOB_CTL0);
     const uint32_t b_ctl1 = read32(GPIOB_CTL1);
     const uint32_t c_ctl0 = read32(GPIOC_CTL0);
@@ -301,7 +304,7 @@ static bool board_gates_and_balancers_low(uint32_t expected_mux,
            output_configured_low(c_ctl0, 5u);
 }
 
-static bool hard_off_matches(uint32_t expected_mux)
+static bool hard_off_matches(uint32_t expected_mux, uint8_t bleed_mask)
 {
 #ifdef HAS_IDLE_TIMER
     if (timer0_idle_active) return false;
@@ -309,7 +312,7 @@ static bool hard_off_matches(uint32_t expected_mux)
         ((read32(GPIOB_CTL1) >> 20u) & 0xFFu) != 0x44u)
         return false;
 #endif
-    return board_gates_and_balancers_low(expected_mux, 0u) &&
+    return board_gates_and_balancers_match(expected_mux, 0u, bleed_mask) &&
            (read32(TIMER0_CCHP) & 0xC000u) == 0u &&
            (read32(TIMER0_CHCTL2) & 0x1555u) == 0u &&
            (read32(TIMER0_CTL0) & 1u) == 0u &&
@@ -318,7 +321,20 @@ static bool hard_off_matches(uint32_t expected_mux)
 }
 
 bool board_safe_check(void)
-{ return hard_off_matches(0u); }
+{ return hard_off_matches(0u, 0u); }
+
+bool board_balance_only_set(uint8_t previous_mask, uint8_t next_mask)
+{
+    if ((previous_mask | next_mask) <= 0x3Fu && hard_off_matches(0u, previous_mask)) {
+        const uint32_t b = balance_port_b(next_mask);
+        const uint32_t c = balance_port_c(next_mask);
+        write32(GPIOB_BOP, ((BALANCE_B & ~b) << 16u) | b);
+        write32(GPIOC_BOP, ((BALANCE_C & ~c) << 16u) | c);
+        if (hard_off_matches(0u, next_mask)) return true;
+    }
+    safe_io_disarm();
+    return false;
+}
 
 #ifdef HAS_IDLE_TIMER
 static bool idle_zero_matches(uint32_t expected_mux)
@@ -326,7 +342,7 @@ static bool idle_zero_matches(uint32_t expected_mux)
     uint32_t input_gate = 0u;
     if (idle_usb_pd_selected) input_gate = PB4_IDLE_MASK;
     return timer0_idle_active &&
-           board_gates_and_balancers_low(expected_mux, input_gate) &&
+           board_gates_and_balancers_match(expected_mux, input_gate, 0u) &&
            timer0_idle_registers_match();
 }
 
@@ -342,5 +358,5 @@ bool board_passive_mux_check(uint8_t selector)
 #ifdef HAS_IDLE_TIMER
     if (timer0_idle_active) return idle_zero_matches(expected_mux);
 #endif
-    return hard_off_matches(expected_mux);
+    return hard_off_matches(expected_mux, 0u);
 }

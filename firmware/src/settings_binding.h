@@ -18,4 +18,10 @@ bool settings_binding_global_change(const GlobalSettings *global,
 bool settings_binding_profile_change(const ProfileChange *change,
                                      unsigned *key, int32_t *value);
 
+bool settings_binding_save_profile_change(const ProfileChange *change);
+/* Save accepted in-session setpoints after the controller has disarmed.
+ * A zero leaves the corresponding profile value as it is. */
+bool settings_binding_save_run_currents(ProgramScreen *screen,
+                                        uint16_t charge_ma, uint16_t discharge_ma);
+
 #endif

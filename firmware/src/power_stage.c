@@ -203,16 +203,6 @@ static bool profile_and_mode_ok(PowerStageMode direction,
            control <= DISCHARGE_CONTROL_MANUAL_MAX_CONTROL;
 }
 
-static uint32_t balance_port_b(uint8_t mask)
-{
-    return ((mask & 0x1Cu) >> 2u) | ((mask & 0x20u) << 5u);
-}
-
-static uint32_t balance_port_c(uint8_t mask)
-{
-    return (mask & 3u) << 4u;
-}
-
 static bool active_registers_match(const PowerStage *stage, bool gate_high)
 {
     if (!stage || !active(stage->mode)) return false;

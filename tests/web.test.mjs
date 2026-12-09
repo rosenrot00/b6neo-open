@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {commands, decode, encode, HidTransport, identifyTelemetry, program, programFields, readResistance, readTelemetry, startProgram, batteryPercent, dcPower} from "../web/protocol.mjs";
+import {commands, decode, encode, HidTransport, identifyTelemetry, program, programFields, readResistance, readTelemetry, startProgram, batteryPercent, dcPower, detectedCellCount} from "../web/protocol.mjs";
 import {voltageCsv, voltageSample} from "../web/voltage-log.mjs";
 
 test("battery level follows the firmware's voltage estimate and 5% steps", () => {
@@ -136,11 +136,32 @@ test("numbered output and input reports use the negotiated report ID and width",
 test("program labels distinguish the different mode IDs used by lithium, nickel and lead batteries", () => {
   const reply = (chemistry, modeId) => new DataView(Uint8Array.of(1, 1, chemistry, 3, modeId, 3, 5, 0, 1, 1).buffer);
   assert.deepEqual(program(reply(1, 2)), {chemistry: 1, cells: 3, mode: "discharge", label: "Discharge",
-    chargeCurrent: 300, dischargeCurrent: 500});
+    balanceOnlySupported: false, balanceOnlyMultiChemistry: false, chargeCurrent: 300, dischargeCurrent: 500});
   assert.equal(program(reply(4, 3)).label, "Re-Peak");
   assert.equal(program(reply(6, 1)).mode, "discharge");
-  assert.equal(program(reply(0, 0)).label, "Balance");
+  assert.equal(program(reply(0, 0)).label, "Balance Charge");
   assert.equal(program(reply(99, 1)), null);
+});
+
+test("Balance Only requests shunts only and requires matching firmware and cell count", () => {
+  const settings = {chemistry: 0, cells: 4, mode: "balanceOnly", values: {}, balanceOnlySupported: true};
+  const reply = new DataView(Uint8Array.of(1, 1, 0, 4, 6, 3, 5, 1, 1, 1).buffer);
+  assert.equal(program(reply).label, "Balance Only");
+  assert.equal(program(reply).balanceOnlySupported, true);
+  assert.deepEqual(programFields(0, "balanceOnly"), []);
+  const {command, body} = startProgram(settings);
+  assert.equal(command, commands.start);
+  assert.deepEqual([...body], [1, 0, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+  assert.throws(() => startProgram({...settings, cells: 1}), /at least two/);
+  assert.throws(() => startProgram({...settings, balanceOnlySupported: false}), /Update/);
+  for (const chemistry of [1, 2, 3, 7]) {
+    assert.equal(startProgram({...settings, chemistry}).body[3], 6);
+    const profile = new DataView(Uint8Array.of(1, 1, chemistry, 4, 6, 0, 0, 3, 1, 1).buffer);
+    assert.equal(program(profile).label, "Balance Only");
+    assert.equal(program(profile).balanceOnlyMultiChemistry, true);
+  }
+  for (const chemistry of [4, 5, 6])
+    assert.throws(() => startProgram({...settings, chemistry}), /battery type/);
 });
 
 test("the resistance query separates triggering a measurement from reading cell values", async () => {
@@ -188,6 +209,15 @@ test("storage and DC Power have independent setpoints and the expected USB forma
   assert.equal(result.command, commands.programOptions);
   assert.deepEqual([...result.body], [1, 1, 46, 224, 5, 20]);
   assert.deepEqual(programFields(dcPower).map(field => field.range.initial), [5000, 1000]);
+});
+
+test("Balance Only uses the detected contiguous cell count", () => {
+  const cells = detectedCellCount([3300, 3300, 3700, 3800, null, null]);
+  assert.equal(cells, 4);
+  const request = startProgram({chemistry: 0, cells, mode: "balanceOnly", balanceOnlySupported: true});
+  assert.equal(request.body[2], 4);
+  assert.equal(detectedCellCount([3300, null, 3700, 3800, null, null]), 0);
+  assert.equal(detectedCellCount(null), 0);
 });
 
 test("CSV records monotonic elapsed time, millivolt precision, and blank unavailable voltages", () => {

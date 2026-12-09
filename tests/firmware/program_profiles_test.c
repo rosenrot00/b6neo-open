@@ -82,8 +82,7 @@ int main(void)
 
     demo.focus = PROGRAM_FIELD_MODE;
     program_screen_key(&demo, KEY_ENTER);
-    program_screen_key(&demo, KEY_MINUS);
-    program_screen_key(&demo, KEY_MINUS);
+    for (unsigned i = 0u; i < 3u; ++i) program_screen_key(&demo, KEY_MINUS);
     program_screen_key(&demo, KEY_ENTER);
     (void)event(&demo, PROFILE_MODE, BATTERY_CHEM_LIPO,
                 PROGRAM_MODE_STORAGE);

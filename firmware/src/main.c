@@ -30,6 +30,7 @@
 #include "discharge_control.h"
 #include "charge_controller.h"
 #include "charge_control.h"
+#include "balance_only.h"
 #include "dc_power_device.h"
 #include "nickel_device.h"
 
@@ -42,10 +43,12 @@ static ProgramScreen ui;
 static SettingsState settings_page;
 static ProgramSound pending_program_sound;
 static uint16_t strip[LCD_STRIP_PIXELS];
-enum { RUN_UI_REFRESH_MS = 200u };
+enum { RUN_UI_POLL_MS = 2u, RUN_UI_REFRESH_MS = 100u };
 static KeyFilter run_keys;
 static ProgramScreen run_draw_state;
 static uint8_t run_strip_y;
+static uint32_t run_last_poll_ms;
+static bool run_refresh_pending;
 static uint32_t run_last_refresh_ms;
 static bool run_enter_redirected;
 static void read_program_taps(BatterySample *battery, BatteryChemistry chemistry)
@@ -145,9 +148,12 @@ static bool idle_input_voltage_ok(const InputSample *input)
 
 static uint32_t usb_program_started_ms;
 static uint16_t usb_idle_output_mv;
-static UsbDischargeTraceSample usb_discharge_trace[USB_DISCHARGE_TRACE_CAPACITY];
-static uint32_t usb_discharge_trace_total;
-static bool usb_trace_charge;
+static union {
+    UsbDischargeTraceSample power[USB_DISCHARGE_TRACE_CAPACITY];
+    UsbBalanceTraceSample balance[USB_BALANCE_TRACE_CAPACITY];
+} usb_trace;
+static uint32_t usb_trace_total;
+static bool usb_trace_charge, usb_trace_balance;
 static BatteryLog battery_log;
 
 static void log_program_begin(uint32_t now_ms)
@@ -155,16 +161,22 @@ static void log_program_begin(uint32_t now_ms)
     const bool discharge = ui.mode == PROGRAM_MODE_DISCHARGE;
     const bool cycle = ui.mode == PROGRAM_MODE_CYCLE_CD || ui.mode == PROGRAM_MODE_CYCLE_DC;
     const bool storage = ui.mode == PROGRAM_MODE_STORAGE;
+    const bool balance_only = ui.mode == PROGRAM_MODE_BALANCE_ONLY;
     const BatteryLogConfig config = {
-        .chemistry = (uint8_t)ui.chemistry, .mode = (uint8_t)ui.mode, .cells = ui.cells,
-        .target_mv = ui.target_mv,
-        .charge_ma = discharge ? 0u : ui.current_ma,
+        .chemistry = (uint8_t)ui.chemistry, .mode = (uint8_t)ui.mode,
+        .cells = program_screen_cell_count(&ui),
+        .target_mv = balance_only ? 0 : ui.target_mv,
+        .charge_ma = discharge || balance_only ? 0u : ui.current_ma,
         .discharge_ma = discharge ? ui.current_ma :
                         cycle || storage ? ui.currents[ui.chemistry][1] : 0u,
         .discharge_target_mv = discharge || storage ? (uint16_t)ui.target_mv :
                           cycle ? (uint16_t)ui.targets[ui.chemistry][2] : 0u
     };
     battery_log_begin(&battery_log, &config, now_ms);
+    if (balance_only) {
+        usb_trace_total = 0u;
+        usb_trace_balance = true;
+    }
 }
 
 static void log_program_ir(const ProgramRunReport *report)
@@ -199,6 +211,29 @@ static void log_program_frame(const ProgramScreen *state, const ControlAdcFrame 
                  BATTERY_LOG_PHASE_DISCHARGE : BATTERY_LOG_PHASE_REST,
         .limit = (uint8_t)report->run_current.limit
     };
+    if (state->program_status == PROGRAM_STATUS_BALANCING &&
+        battery_log.state == BATTERY_LOG_STARTING) {
+        battery_log.config.cells = frame->cells;
+        battery_log.before.pack_valid = true;
+        battery_log.before.pack_mv = frame->pack_mv;
+        battery_log.before.cell_valid_mask = frame->cell_valid_mask;
+        for (unsigned i = 0u; i < 6u; ++i)
+            battery_log.before.cell_mv[i] = frame->cell_mv[i];
+    }
+    if (state->program_status == PROGRAM_STATUS_BALANCING && usb_trace_balance) {
+        UsbBalanceTraceSample *sample =
+            &usb_trace.balance[usb_trace_total++ % USB_BALANCE_TRACE_CAPACITY];
+        *sample = (UsbBalanceTraceSample){
+            .average_ma = report->average_bleed_ma,
+            .pulse_mask = report->balance_pulse_mask,
+            .selected_mask = report->bleed_mask,
+            .pulse_ms = report->balance_pulse_ms,
+            .cycle_ms = report->balance_cycle_ms,
+            .adc_ms = (uint8_t)(frame->completed_at_ms - frame->started_at_ms)
+        };
+        for (unsigned cell = 0u; cell < 6u; ++cell)
+            sample->cell_mv[cell] = frame->unfiltered_cell_mv[cell];
+    }
     for (unsigned i = 0u; i < 6u; ++i)
         if (point.cell_mask & (1u << i)) point.cell_mv[i] = frame->cell_mv[i];
     log_program_ir(report);
@@ -210,14 +245,15 @@ static void log_program_frame(const ProgramScreen *state, const ControlAdcFrame 
 void usb_power_trace_reset(bool charge)
 {
     usb_trace_charge = charge;
-    usb_discharge_trace_total = 0u;
+    usb_trace_balance = false;
+    usb_trace_total = 0u;
 }
 
 void usb_power_trace_record(PowerTracePhase phase,
     const ControlAdcFrame *frame, uint16_t control)
 {
     const int16_t current_ma = (int16_t)frame->current_ma;
-    usb_discharge_trace[usb_discharge_trace_total % USB_DISCHARGE_TRACE_CAPACITY] =
+    usb_trace.power[usb_trace_total % USB_DISCHARGE_TRACE_CAPACITY] =
         (UsbDischargeTraceSample){
             .time_ms = frame->completed_at_ms,
             .input_mv = frame->input_mv,
@@ -229,7 +265,7 @@ void usb_power_trace_record(PowerTracePhase phase,
             .phase = (uint8_t)phase,
             .adc_ms = (uint8_t)(frame->completed_at_ms - frame->started_at_ms)
         };
-    ++usb_discharge_trace_total;
+    ++usb_trace_total;
 }
 
 static uint32_t boot_reset_flags;
@@ -296,7 +332,7 @@ static UsbDiagSnapshot usb_snapshot(uint32_t uptime_ms)
     for (unsigned cell = 0u; cell < 6u; ++cell)
         result.cell_ir_mohm[cell] = ui.ir_cell_mohm[cell];
     result.chemistry = (uint8_t)ui.chemistry;
-    result.cells = ui.cells;
+    result.cells = program_screen_cell_count(&ui);
     result.mode = (uint8_t)ui.mode;
     result.charge_ma = ui.currents[ui.chemistry][0];
     result.discharge_ma = ui.currents[ui.chemistry][1];
@@ -338,8 +374,13 @@ static UsbDiagSnapshot usb_snapshot(uint32_t uptime_ms)
         result.bench.target_ma = ui.dc_current_ma;
     }
     result.bench.charge_available = true;
-    result.discharge_trace = usb_discharge_trace;
-    result.discharge_trace_total = usb_discharge_trace_total;
+    if (usb_trace_balance) {
+        result.balance_trace = usb_trace.balance;
+        result.balance_trace_total = usb_trace_total;
+    } else {
+        result.discharge_trace = usb_trace.power;
+        result.discharge_trace_total = usb_trace_total;
+    }
     result.trace_charge = usb_trace_charge;
     result.bench.reason = ui.last_run_reason;
     result.bench.direction = (uint8_t)ui.last_run_direction;
@@ -387,12 +428,12 @@ static bool usb_apply_program(const UsbDiagControl *control)
     if (control->cycle_count) profiles.cycle_count = control->cycle_count;
     if (control->cycle_rest_min) profiles.cycle_rest_min = control->cycle_rest_min;
     ProgramScreenProfile *profile = &profiles.chemistry[control->chemistry];
-    profile->cells = control->cells;
+    if (control->mode != PROGRAM_MODE_BALANCE_ONLY) profile->cells = control->cells;
     profile->mode = control->mode;
     if (control->mode == PROGRAM_MODE_DISCHARGE) {
         profile->discharge_current_ma = control->current_ma;
         profile->discharge_target_mv = (int16_t)control->target_mv;
-    } else {
+    } else if (control->mode != PROGRAM_MODE_BALANCE_ONLY) {
         profile->charge_current_ma = control->current_ma;
         if (control->mode == PROGRAM_MODE_STORAGE) {
             profile->storage_target_mv = (int16_t)control->target_mv;
@@ -583,11 +624,44 @@ static void begin_run_refresh(ProgramScreen *state, uint32_t now_ms)
     run_last_refresh_ms = now_ms;
 }
 
-static bool update_active_program(void *context, uint8_t raw_keys,
-                             const ControlAdcFrame *frame,
-                             uint32_t now_ms, uint32_t moved_mah,
-                             const ProgramRunReport *report,
-                             uint16_t *new_current_ma)
+static bool poll_active_program(void *context, uint8_t raw_keys, uint32_t now_ms)
+{
+    if (now_ms - run_last_poll_ms < RUN_UI_POLL_MS) return true;
+    run_last_poll_ms = now_ms;
+    ProgramScreen *state = context;
+    bool refresh = run_refresh_pending;
+    if (!service_display()) return false;
+    const KeyEvent key = key_filter_poll(&run_keys, &key_timing_default, now_ms, raw_keys);
+    const ProgramScreenPage previous_page = state->page;
+    if (key.kind == KEY_EVENT_SHORT || key.kind == KEY_EVENT_REPEAT) {
+        program_screen_key(state, key.key == KEY_RAW_PLUS ? KEY_PLUS :
+                                  key.key == KEY_RAW_MINUS ? KEY_MINUS : KEY_ENTER);
+        refresh = true;
+    } else if (key.kind == KEY_EVENT_LONG) {
+        program_screen_long_enter(state);
+        refresh = true;
+    }
+    if (state->page != previous_page && key.kind != KEY_EVENT_REPEAT)
+        play_key_tone(now_ms);
+
+    if (refresh || (run_strip_y == UI_SCREEN_HEIGHT &&
+            (uint32_t)(now_ms - run_last_refresh_ms) >= RUN_UI_REFRESH_MS)) {
+        state->frame = (uint8_t)((state->elapsed_ms % 1700u) * 16u / 1700u);
+        run_refresh_pending = false;
+        begin_run_refresh(state, now_ms);
+    }
+    if (run_strip_y < UI_SCREEN_HEIGHT) {
+        if (!program_screen_draw_strip(&run_draw_state, run_strip_y, strip,
+                                      LCD_STRIP_PIXELS, lcd_update))
+            return false;
+        run_strip_y += LCD_STRIP_HEIGHT;
+    }
+    return true;
+}
+
+static bool update_active_program(void *context, const ControlAdcFrame *frame,
+                                  uint32_t now_ms, const ProgramRunReport *report,
+                                  uint16_t *new_current_ma)
 {
     ProgramScreen *state = context;
     if (!state || !report || !frame) return false;
@@ -614,8 +688,8 @@ static bool update_active_program(void *context, uint8_t raw_keys,
     if (!state->dc_power_selected &&
         (state->program_status != PROGRAM_STATUS_DISCHARGING &&
          state->program_status != PROGRAM_STATUS_CHARGING &&
+         state->program_status != PROGRAM_STATUS_BALANCING &&
          state->program_status != PROGRAM_STATUS_REST)) return false;
-    if (!service_display()) return false;
     if (!state->dc_power_selected) log_program_frame(state, frame, report, now_ms);
     if (frame->scan_raw_valid) {
         const uint8_t mode = ADC_TRACE_ACTIVE_DMA;
@@ -626,12 +700,13 @@ static bool update_active_program(void *context, uint8_t raw_keys,
         ++adc_benchmark.sequence;
     }
     OutputCurrentSample current = {
-        .current_valid = true,
+        .current_valid = state->program_status != PROGRAM_STATUS_BALANCING,
         .direction = frame->current_direction,
         .current_ma = frame->current_ma
     };
     program_screen_set_output_current(state, &current);
-    if (!state->dc_power_selected) program_screen_set_moved_mah(state, true, moved_mah);
+    if (!state->dc_power_selected && state->program_status != PROGRAM_STATUS_BALANCING)
+        program_screen_set_moved_mah(state, true, report->moved_mah);
     state->battery.pack_valid = true;
     state->battery.pack_mv = frame->pack_mv;
     state->elapsed_ms = report->elapsed_ms;
@@ -646,6 +721,10 @@ static bool update_active_program(void *context, uint8_t raw_keys,
     if (sound_input_ok(&state->input)) {
         if (charge_completed) play_program_tone(PROGRAM_SOUND_COMPLETE, now_ms);
     } else key_sound_stop();
+    state->bleed_mask = report->bleed_mask;
+    state->average_bleed_ma = report->average_bleed_ma;
+    refresh |= state->program_status == PROGRAM_STATUS_BALANCING &&
+        state->battery.cell_valid_mask != frame->cell_valid_mask;
     state->battery.cell_valid_mask = frame->cell_valid_mask;
     for (unsigned i = 0u; i < 6u; ++i)
         state->battery.cell_mv[i] = frame->cell_mv[i];
@@ -658,30 +737,10 @@ static bool update_active_program(void *context, uint8_t raw_keys,
     }
 
     program_screen_set_run_current(state, &report->run_current);
-    KeyEvent key = key_filter_poll(&run_keys, &key_timing_default, now_ms, raw_keys);
-    if (key.kind == KEY_EVENT_SHORT || key.kind == KEY_EVENT_REPEAT) {
-        program_screen_key(state, key.key == KEY_RAW_PLUS ? KEY_PLUS :
-                                  key.key == KEY_RAW_MINUS ? KEY_MINUS : KEY_ENTER);
-        refresh = true;
-    } else if (key.kind == KEY_EVENT_LONG) {
-        program_screen_long_enter(state);
-        refresh = true;
-    }
+    run_refresh_pending |= refresh;
     CurrentSetpointRequest current_request;
     if (program_screen_take_current_request(state, &current_request))
         *new_current_ma = current_request.current_ma;
-
-    if (refresh || (run_strip_y == UI_SCREEN_HEIGHT &&
-            (uint32_t)(now_ms - run_last_refresh_ms) >= RUN_UI_REFRESH_MS)) {
-        state->frame = (uint8_t)((report->elapsed_ms % 1700u) * 16u / 1700u);
-        begin_run_refresh(state, now_ms);
-    }
-    if (run_strip_y < UI_SCREEN_HEIGHT) {
-        if (!program_screen_draw_strip(&run_draw_state, run_strip_y, strip,
-                                      LCD_STRIP_PIXELS, lcd_update))
-            return false;
-        run_strip_y += LCD_STRIP_HEIGHT;
-    }
     return true;
 }
 
@@ -748,11 +807,7 @@ static void navigate(uint8_t pressed, bool repeated)
         program_screen_key_with_repeat(&ui, key, repeated);
         ProfileChange change;
         if (program_screen_take_profile_change(&ui, &change)) {
-            unsigned setting_key;
-            int32_t setting_value;
-            if (!settings_binding_profile_change(&change, &setting_key,
-                                                 &setting_value) ||
-                !settings_store_save_value(setting_key, setting_value)) {
+            if (!settings_binding_save_profile_change(&change)) {
                 (void)program_screen_apply_profiles(&ui, &previous);
                 program_screen_set_storage_error(&ui, true);
             } else program_screen_set_storage_error(&ui, false);
@@ -853,7 +908,7 @@ static ResistanceMeasurementOutcome run_manual_resistance(
         ui.cells, (uint16_t)ui.targets[ui.chemistry][2],
         DISCHARGE_CONTROL_TARGET_MA, false, true, global_settings.input_source,
         (uint16_t)global_settings.min_input_mv, (ProgramRunLimits){0},
-        0, 0, 0, &report);
+        0, 0, &report);
     ui.last_run_reason = (uint8_t)report.reason;
     ui.last_run_ir_detail = report.ir_detail;
     ui.last_run_elapsed_ms = report.elapsed_ms;
@@ -1306,6 +1361,7 @@ void app_main(void)
                 ui.program_status == PROGRAM_STATUS_DC_ON ||
                 ui.program_status == PROGRAM_STATUS_CHARGING ||
                 ui.program_status == PROGRAM_STATUS_DISCHARGING ||
+                ui.program_status == PROGRAM_STATUS_BALANCING ||
                 ui.program_status == PROGRAM_STATUS_REST ||
                 ui.program_status == PROGRAM_STATUS_STOPPING) {
                 /* A long ENTER is an immediate hard stop during any active
@@ -1465,6 +1521,8 @@ void app_main(void)
                 const LithiumChemistry lithium_chemistry = (LithiumChemistry)chemistry;
                 const bool lithium_cells = !dc_requested && discharge_uses_lithium_limits(chemistry) &&
                                            ui.cells >= 1u && ui.cells <= 6u;
+                const bool balance_only_requested = lithium_cells &&
+                    ui.mode == PROGRAM_MODE_BALANCE_ONLY;
                 charge_requested = lithium_cells &&
                     (ui.mode == PROGRAM_MODE_CHARGE || ui.mode == PROGRAM_MODE_BALANCE) &&
                     charge_control_target_valid(lithium_chemistry, false, (uint16_t)ui.target_mv,
@@ -1474,17 +1532,16 @@ void app_main(void)
                                                  ui.current_ma) &&
                     discharge_control_target_valid(stored_discharge_ma);
                 const bool start_supported = dc_requested || discharge_requested || charge_requested ||
-                    storage_requested
-                    || nickel_requested
-                    ;
+                    storage_requested || balance_only_requested || nickel_requested;
                 ChargerFault connection_fault = CHARGER_FAULT_NONE;
                 if (start_supported) {
-                    play_program_tone(dc_requested || storage_requested ? PROGRAM_SOUND_STORAGE_START :
+                    play_program_tone(dc_requested || storage_requested || balance_only_requested ?
+                        PROGRAM_SOUND_STORAGE_START :
                         charge_requested || nickel_initial_charge ? PROGRAM_SOUND_CHARGE_START :
                         PROGRAM_SOUND_DISCHARGE_START, monotonic_ms());
                     ui.connection_issue = PROGRAM_CONNECTION_OK;
                 }
-                if (start_supported && !dc_requested) {
+                if (start_supported && !dc_requested && !balance_only_requested) {
                     if (!battery_ready && fan_adc_ready)
                         battery_ready = battery_measure_init();
                     if (battery_ready) {
@@ -1517,7 +1574,7 @@ void app_main(void)
                                        connection_fault, monotonic_ms(), 0u, 0u);
                 } else if (start_supported) {
                     /* The controller owns TIMER0 and ADC0 until output stops.
-                     * The UI callback writes at most one display region per frame. */
+                     * Display work runs in the time between ADC frames. */
                     board_idle_exit();
                     idle_active = false;
                     idle_pending = false;
@@ -1526,8 +1583,8 @@ void app_main(void)
                     if (!storage_requested && !dc_requested) {
                         bool starting_charge = charge_requested;
                         starting_charge = starting_charge || nickel_initial_charge;
-                        program_screen_set_program_status(&ui,
-                            starting_charge ?
+                        program_screen_set_program_status(&ui, balance_only_requested ?
+                            PROGRAM_STATUS_BALANCING : starting_charge ?
                             PROGRAM_STATUS_CHARGING : PROGRAM_STATUS_DISCHARGING);
                         if (!draw_active()) display_probe_forever();
                     }
@@ -1537,7 +1594,14 @@ void app_main(void)
                                        keys_raw_pressed());
                     run_strip_y = UI_SCREEN_HEIGHT;
                     run_last_refresh_ms = monotonic_ms();
+                    run_last_poll_ms = run_last_refresh_ms - RUN_UI_POLL_MS;
+                    run_refresh_pending = false;
                     run_enter_redirected = false;
+                    const ProgramRunUi run_ui = {
+                        .context = &ui,
+                        .update = update_active_program,
+                        .poll = poll_active_program
+                    };
                     ProgramRunReport report = {0};
                     const ProgramRunLimits limits = {
                         .time_ms = global_settings.safety_timer_min * 60000u,
@@ -1558,10 +1622,15 @@ void app_main(void)
                             dc_settings, global_settings.input_source,
                             (uint16_t)global_settings.min_input_mv,
                             (uint16_t)global_settings.max_input_power_w,
-                            pd_bus_ready ? &dc_pd_port : 0, update_active_program, &ui, &report);
+                            pd_bus_ready ? &dc_pd_port : 0, &run_ui, &report);
                         BatterySample output = {0};
                         (void)battery_read_pack_now(&output);
                         program_screen_set_battery(&ui, &output);
+                    } else if (balance_only_requested) {
+                        run_result = run_balance_only(hardware_time, &fwdgt_started, &fan_thermal,
+                            lithium_chemistry, ui.input, global_settings.input_source,
+                            (uint16_t)global_settings.min_input_mv, limits.time_ms,
+                            &run_ui, &report);
                     } else if (nickel_requested) {
                         if (!pd_bus_ready)
                             pd_bus_ready = pd_status_bus_init_device(
@@ -1577,7 +1646,7 @@ void app_main(void)
                             (uint16_t)global_settings.min_input_mv,
                             (uint16_t)global_settings.max_input_power_w,
                             pd_bus_ready ? &nickel_pd_port : 0,
-                            update_active_program, &ui, &report);
+                            &run_ui, &report);
                     } else
                     if (storage_requested) {
                         LithiumDirection direction;
@@ -1616,7 +1685,7 @@ void app_main(void)
                             limits,
                             pd_bus_ready ? &charge_pd_port : 0,
                             &startup_baseline,
-                            update_active_program, &ui, &report);
+                            &run_ui, &report);
                     } else
                     if (discharge_requested) {
                         const uint16_t discharge_ma = storage_requested ?
@@ -1628,10 +1697,16 @@ void app_main(void)
                             global_settings.input_source,
                             (uint16_t)global_settings.min_input_mv,
                             limits, &startup_baseline,
-                            update_active_program, &ui, &report);
+                            &run_ui, &report);
                     }
                     if (run_result == PROGRAM_RUN_STOPPED)
                         play_program_tone(PROGRAM_SOUND_STOPPED, monotonic_ms());
+                    if (report.live_charge_ma || report.live_discharge_ma) {
+                        const bool saved = board_safe_check() &&
+                            settings_binding_save_run_currents(&ui, report.live_charge_ma,
+                                                                report.live_discharge_ma);
+                        program_screen_set_storage_error(&ui, !saved);
+                    }
                     program_screen_set_output_current(&ui, 0);
                     ui.input.source = INPUT_SOURCE_UNKNOWN;
                     ui.input.limit_valid = false;

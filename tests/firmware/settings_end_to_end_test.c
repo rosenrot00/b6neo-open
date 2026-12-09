@@ -99,11 +99,8 @@ static void load_ui(GlobalSettings *global, ProgramScreenProfiles *profiles,
 static void save_confirmed_change(ProgramScreen *demo)
 {
     ProfileChange change;
-    unsigned key;
-    int32_t value;
     assert(program_screen_take_profile_change(demo, &change));
-    assert(settings_binding_profile_change(&change, &key, &value));
-    assert(settings_store_save_value(key, value));
+    assert(settings_binding_save_profile_change(&change));
     assert(!program_screen_take_profile_change(demo, &change));
 }
 
@@ -218,7 +215,7 @@ int main(void)
            sodium_reboot.cells == 4u);
     sodium_reboot.focus = PROGRAM_FIELD_MODE;
     program_screen_key(&sodium_reboot, KEY_ENTER);
-    for (unsigned i = 0u; i < 3u; ++i)
+    for (unsigned i = 0u; i < 4u; ++i)
         program_screen_key(&sodium_reboot, KEY_MINUS);
     program_screen_key(&sodium_reboot, KEY_ENTER);
     assert(sodium_reboot.mode == PROGRAM_MODE_DISCHARGE);
@@ -236,6 +233,15 @@ int main(void)
     load_ui(&global, &profiles, &sodium_reboot);
     assert(sodium_reboot.mode == PROGRAM_MODE_DISCHARGE &&
            sodium_reboot.target_mv == 1500);
+    sodium_reboot.focus = PROGRAM_FIELD_MODE;
+    program_screen_key(&sodium_reboot, KEY_ENTER);
+    program_screen_key(&sodium_reboot, KEY_PLUS);
+    program_screen_key(&sodium_reboot, KEY_PLUS);
+    program_screen_key(&sodium_reboot, KEY_ENTER);
+    assert(sodium_reboot.mode == PROGRAM_MODE_BALANCE_ONLY);
+    save_confirmed_change(&sodium_reboot);
+    load_ui(&global, &profiles, &sodium_reboot);
+    assert(sodium_reboot.mode == PROGRAM_MODE_BALANCE_ONLY);
 
     assert(profiles.cycle_count == 3u && profiles.cycle_rest_min == 42u);
     profiles.selected_chemistry = BATTERY_CHEM_NIMH;
@@ -282,6 +288,29 @@ int main(void)
     load_ui(&global, &profiles, &cycle);
     assert(cycle.dc_voltage_mv == 12500u && cycle.dc_current_ma == 2700u);
     assert(!cycle.dc_power_selected && cycle.chemistry == BATTERY_CHEM_NAION);
+
+    /* A discharge-only run updates its next starting current. */
+    profiles.chemistry[BATTERY_CHEM_NAION].mode = PROGRAM_MODE_DISCHARGE;
+    assert(program_screen_apply_profiles(&cycle, &profiles));
+    const uint16_t sodium_charge_ma = cycle.currents[BATTERY_CHEM_NAION][0];
+    assert(settings_binding_save_run_currents(&cycle, 0u, 900u));
+    assert(cycle.current_ma == 900u);
+    load_ui(&global, &profiles, &cycle);
+    assert(profiles.chemistry[BATTERY_CHEM_NAION].discharge_current_ma == 900u);
+    assert(profiles.chemistry[BATTERY_CHEM_NAION].charge_current_ma == sodium_charge_ma);
+
+    /* With two directions in a single run, both settings survive a reboot. */
+    profiles.selected_chemistry = BATTERY_CHEM_NIMH;
+    profiles.chemistry[BATTERY_CHEM_NIMH].mode = PROGRAM_MODE_CYCLE_CD;
+    assert(program_screen_apply_profiles(&cycle, &profiles));
+    assert(settings_binding_save_run_currents(&cycle, 1200u, 700u));
+    assert(cycle.current_ma == 1200u);
+    assert(!settings_binding_save_run_currents(&cycle, 125u, 0u));
+    assert(cycle.current_ma == 1200u);
+    load_ui(&global, &profiles, &cycle);
+    assert(profiles.chemistry[BATTERY_CHEM_NIMH].charge_current_ma == 1200u);
+    assert(profiles.chemistry[BATTERY_CHEM_NIMH].discharge_current_ma == 700u);
+    assert(profiles.chemistry[BATTERY_CHEM_NAION].discharge_current_ma == 900u);
 
     settings_store_load_all(&snapshot);
     assert(snapshot.display.backlight == 0u &&

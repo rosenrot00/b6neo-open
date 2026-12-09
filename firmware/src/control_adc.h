@@ -147,7 +147,10 @@ typedef enum {
     CONTROL_ADC_TAPS_REQUIRED,
     CONTROL_ADC_TAPS_OPTIONAL,
     CONTROL_ADC_TAPS_ABSENT,
-    CONTROL_ADC_TAPS_NAION_REQUIRED
+    CONTROL_ADC_TAPS_NAION_REQUIRED,
+    /* Sample all taps and VIN with the converter off. Pack voltage is their sum. */
+    CONTROL_ADC_TAPS_BALANCE_ONLY,
+    CONTROL_ADC_TAPS_BALANCE_ONLY_NAION
 } ControlAdcTapMode;
 /* Single-cell interleaved scan with 20 ranks. Each rank keeps the middle 16
  * of the final 32 conversions. A callback verifies the active stage and
@@ -160,7 +163,8 @@ ControlAdcStatus control_adc_scan_single_cell(
     ControlAdcMuxCheck check, ControlAdcCurrentStep current_step,
     void *context);
 /* OPTIONAL accepts either all selected taps or none. A charge run locks
- * the selected feedback path using REQUIRED or ABSENT after preflight. */
+ * the selected feedback path using REQUIRED or ABSENT after preflight.
+ * In the balance-only modes, cells == 0 detects 2–6 contiguous taps. */
 ControlAdcStatus control_adc_scan_balance_taps(
     uint8_t cells, ControlAdcTapMode taps, ControlAdcFrame *frame,
     bool first_active, ControlAdcMuxCheck check,

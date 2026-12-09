@@ -44,8 +44,8 @@ static ChargerFault nickel_fault_code(NickelLeadOutput state)
 ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
     FanThermal *thermal, const NickelLeadConfig *config,
     uint8_t input_source, uint16_t min_input_mv, uint16_t max_input_power_w,
-    const SourceStatusPdPort *pd_port, ProgramRunUiStep ui_step,
-    void *ui_context, ProgramRunReport *report)
+    const SourceStatusPdPort *pd_port, const ProgramRunUi *ui,
+    ProgramRunReport *report)
 {
     ProgramRunResult result = PROGRAM_RUN_REJECTED;
     PowerStage stage = {0};
@@ -155,18 +155,23 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
         NICKEL_LEAD_OUTPUT_DISCHARGE : NICKEL_LEAD_OUTPUT_CHARGE;
     result = PROGRAM_RUN_FAULT;
     for (;;) {
+        const uint8_t keys = keys_raw_pressed();
+        if (program_enter_stop_requested(keys) || usb_program_stop_requested()) {
+            result = PROGRAM_RUN_STOPPED;
+            break;
+        }
         now = monotonic_ms();
-        if ((uint32_t)(now - last_sample) < 10u) continue;
-        if ((uint32_t)(now - last_sample) > 25u) {
+        const uint32_t elapsed_ms = now - last_sample;
+        if (elapsed_ms < 10u) {
+            if (program_run_poll_ui(ui, keys, now, 10u - elapsed_ms)) continue;
+            report->reason = RUN_REASON_DISPLAY;
+            break;
+        }
+        if (elapsed_ms > 25u) {
             report->reason = RUN_REASON_TICK_LATE;
             break;
         }
         last_sample = now;
-        if (program_enter_stop_requested(keys_raw_pressed()) ||
-            usb_program_stop_requested()) {
-            result = PROGRAM_RUN_STOPPED;
-            break;
-        }
         if (!fan_check_active(thermal, now, frame.input_mv)) {
             report->reason = RUN_REASON_THERMAL;
             break;
@@ -470,18 +475,21 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
                     RUN_LIMIT_RAMP : RUN_LIMIT_SETPOINT
         };
         uint16_t new_current_ma = 0u;
-        if (ui_step && !ui_step(ui_context, keys_raw_pressed(), &frame,
-                                now, report->moved_mah, report, &new_current_ma)) {
+        if (ui && ui->update &&
+            !ui->update(ui->context, &frame, now, report, &new_current_ma)) {
             report->reason = RUN_REASON_DISPLAY;
             break;
         }
         if (adjustable && new_current_ma >= report->run_current.min_ma &&
             new_current_ma <= report->run_current.max_ma && new_current_ma % 100u == 0u &&
             new_current_ma != goal_ma) {
-            if (charging) nickel_lead_retarget_charge(&program, new_current_ma);
-            else {
+            if (charging) {
+                nickel_lead_retarget_charge(&program, new_current_ma);
+                report->live_charge_ma = new_current_ma;
+            } else {
                 program.config.discharge_current_ma = new_current_ma;
                 program.live_discharge = true;
+                report->live_discharge_ma = new_current_ma;
             }
         }
         if (discharging && program.live_discharge &&

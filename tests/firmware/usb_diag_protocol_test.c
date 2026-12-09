@@ -1,6 +1,7 @@
 #include "usb_diag_protocol.h"
 #include "usb_diag_service.h"
 #include "charger_ui.h"
+#include "../../firmware/firmware_version.h"
 
 #include <assert.h>
 #include <string.h>
@@ -20,15 +21,21 @@ static void identity_and_snapshot(void)
            USB_DIAG_OK);
     assert(length == 22u && response[0] == 0x0fu && response[1] == 20u);
     static const uint8_t runtime_identity[] = {
-        'B', '6', 'O', 'P', 'E', 'N', 1u, 0u, 0u, 0u, 0u, 7u, 0u, 1u, 0u, 0x4du
+        'B', '6', 'O', 'P', 'E', 'N', 1u, 0u, 0u, 0u, 0u,
+        USB_VERSION_MAJOR, USB_VERSION_MINOR, 1u, 0u
     };
+    unsigned identity_sum = 0u;
+    for (size_t i = 0u; i < sizeof runtime_identity; ++i)
+        identity_sum += runtime_identity[i];
+    const uint8_t identity_check_byte = (uint8_t)(0u - identity_sum);
     assert(memcmp(response + 5u, runtime_identity, sizeof runtime_identity) == 0);
-    assert(response[21] == 0x58u);
+    assert(response[20] == identity_check_byte && response[21] == 0x58u);
     const uint8_t mac_identity_request[21] = {0x0f, 19, 0x57, 1, [20] = 0x58};
     assert(usb_diag_handle(mac_identity_request, sizeof mac_identity_request,
                            &sample, response, sizeof response, &length, NULL) ==
            USB_DIAG_OK);
     assert(length == 22u && memcmp(response + 5u, runtime_identity, sizeof runtime_identity) == 0);
+    assert(response[20] == identity_check_byte && response[21] == 0x58u);
     assert(usb_diag_handle(snapshot_request, sizeof snapshot_request,
                            &sample, response, sizeof response, &length, NULL) ==
            USB_DIAG_OK);
@@ -184,6 +191,25 @@ static void charger_master_requests(void)
     assert(control.chemistry == BATTERY_CHEM_NAION &&
            control.mode == PROGRAM_MODE_CHARGE && control.cells == 1u &&
            control.current_ma == 200u && control.target_mv == 3450u);
+    uint8_t balance_only[] = {0x0fu, 18u, 5u, 1u, 0u, 4u, 6u, 0u, 0u,
+                              0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u, 0x11u};
+    assert(usb_diag_handle(balance_only, sizeof balance_only, &sample, response,
+                           sizeof response, &length, &control) == USB_DIAG_CONTROL_REQUEST);
+    assert(control.mode == PROGRAM_MODE_BALANCE_ONLY && !control.target_mv && !control.current_ma);
+    balance_only[4] = BATTERY_CHEM_NAION;
+    balance_only[19] = (uint8_t)(0x11u + BATTERY_CHEM_NAION);
+    assert(usb_diag_handle(balance_only, sizeof balance_only, &sample, response,
+                           sizeof response, &length, &control) == USB_DIAG_CONTROL_REQUEST);
+    assert(control.chemistry == BATTERY_CHEM_NAION && control.mode == PROGRAM_MODE_BALANCE_ONLY);
+    balance_only[4] = BATTERY_CHEM_NIMH;
+    balance_only[19] = (uint8_t)(0x11u + BATTERY_CHEM_NIMH);
+    assert(usb_diag_handle(balance_only, sizeof balance_only, &sample, response,
+                           sizeof response, &length, &control) == USB_DIAG_UNSUPPORTED);
+    balance_only[4] = BATTERY_CHEM_LIPO;
+    balance_only[7] = 1u;
+    balance_only[19] = 0x12u;
+    assert(usb_diag_handle(balance_only, sizeof balance_only, &sample, response,
+                           sizeof response, &length, &control) == USB_DIAG_UNSUPPORTED);
     sample.work_state = 1u;
     assert(usb_diag_handle(start, sizeof start, &sample, response,
                            sizeof response, &length, &control) == USB_DIAG_UNSUPPORTED);
@@ -282,6 +308,34 @@ static void discharge_trace_readback(void)
     assert(usb_diag_handle(request, sizeof request, &snapshot, response,
                            sizeof response, &length, &control) == USB_DIAG_OK);
     assert(length == 13u && response[6] == 0u && response[7] == 0u);
+}
+
+static void balance_trace_readback(void)
+{
+    static const UsbBalanceTraceSample samples[USB_BALANCE_TRACE_CAPACITY] = {
+        [1] = {.cell_mv = {3300u, 3710u}, .average_ma = 270u,
+               .pulse_mask = 2u, .selected_mask = 2u,
+               .pulse_ms = 25u, .cycle_ms = 46u, .adc_ms = 15u}
+    };
+    UsbDiagSnapshot snapshot = {
+        .balance_trace = samples,
+        .balance_trace_total = USB_BALANCE_TRACE_CAPACITY + 1u
+    };
+    const uint8_t request[] = {0x0fu, 4u, 0x7bu, 0u, 0u, 0x7bu};
+    uint8_t response[32];
+    size_t length;
+    assert(usb_diag_handle(request, sizeof request, &snapshot, response,
+                           sizeof response, &length, NULL) == USB_DIAG_OK);
+    assert(length == sizeof response && response[2] == 0x7bu);
+    const uint8_t expected[] = {
+        1u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u,
+        0xe4u, 0x0cu, 0x7eu, 0x0eu, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0x0eu, 1u, 2u, 2u, 25u, 46u, 15u
+    };
+    assert(memcmp(response + 3u, expected, sizeof expected) == 0);
+    snapshot.work_state = 1u;
+    assert(usb_diag_handle(request, sizeof request, &snapshot, response,
+                           sizeof response, &length, NULL) == USB_DIAG_UNSUPPORTED);
 }
 
 static size_t log_reply(const UsbDiagSnapshot *snapshot, uint8_t command,
@@ -506,6 +560,7 @@ int main(void)
     queued_dispatch();
     charger_master_requests();
     discharge_trace_readback();
+    balance_trace_readback();
     battery_log_session();
     battery_log_charge_and_discharge();
     adc_benchmark_protocol();

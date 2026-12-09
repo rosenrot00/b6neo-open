@@ -47,7 +47,8 @@ typedef enum {
     PROGRAM_STATUS_STOPPED,
     PROGRAM_STATUS_REJECTED,
     PROGRAM_STATUS_FAULT,
-    PROGRAM_STATUS_DC_ON
+    PROGRAM_STATUS_DC_ON,
+    PROGRAM_STATUS_BALANCING
 } ProgramStatus;
 typedef enum {
     PROGRAM_CONNECTION_OK,
@@ -166,6 +167,8 @@ typedef struct {
     uint16_t input_cutoff_mv;
     PdTelemetry pd;
     BatterySample battery;
+    uint8_t bleed_mask;
+    uint16_t average_bleed_ma;
     OutputCurrentSample output_current;
     /* Valid only for the presently connected pack and confirmed profile. */
     uint8_t ir_cell_valid_mask;
@@ -222,8 +225,8 @@ void program_screen_get_profiles(const ProgramScreen *state, ProgramScreenProfil
 bool program_screen_apply_profiles(ProgramScreen *state, const ProgramScreenProfiles *profiles);
 /* Returns only confirmed changed fields, never drafts or navigation. */
 bool program_screen_take_profile_change(ProgramScreen *state, ProfileChange *change);
-/* A live edit changes the display setpoint only after controller acknowledgement.
- * It never writes the saved default profile while output is active. */
+/* The displayed setpoint follows the controller acknowledgement.
+ * The controller reports accepted edits for the idle-time profile save. */
 bool program_screen_take_current_request(ProgramScreen *state, CurrentSetpointRequest *request);
 void program_screen_set_run_current(ProgramScreen *state, const RunCurrent *current);
 bool program_screen_ack_current_request(ProgramScreen *state, uint32_t id,
@@ -234,6 +237,7 @@ void program_screen_tick(ProgramScreen *state);
 void program_screen_set_input(ProgramScreen *state, const InputSample *sample);
 void program_screen_set_pd_telemetry(ProgramScreen *state,
                                 const PdTelemetry *telemetry);
+uint8_t program_screen_cell_count(const ProgramScreen *screen);
 void program_screen_set_battery(ProgramScreen *state, const BatterySample *sample);
 bool program_screen_update_balance_meter(ProgramScreen *state, bool external_input_present);
 /* Show completed cell values or a terminal failure/abort; NULL clears IR. */

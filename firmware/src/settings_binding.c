@@ -140,3 +140,34 @@ bool settings_binding_profile_change(const ProfileChange *change,
     *value = change->value;
     return true;
 }
+
+bool settings_binding_save_profile_change(const ProfileChange *change)
+{
+    unsigned key;
+    int32_t value;
+    return settings_binding_profile_change(change, &key, &value) &&
+           settings_store_save_value(key, value);
+}
+
+bool settings_binding_save_run_currents(ProgramScreen *screen,
+                                        uint16_t charge_ma, uint16_t discharge_ma)
+{
+    const uint16_t currents[] = {charge_ma, discharge_ma};
+    const unsigned displayed = screen->mode == PROGRAM_MODE_DISCHARGE ? 1u : 0u;
+    bool saved = true;
+    for (unsigned i = 0u; i < 2u; ++i) {
+        if (!currents[i]) continue;
+        const ProfileChange change = {
+            .field = i == 0u ? PROFILE_CHARGE_CURRENT : PROFILE_DISCHARGE_CURRENT,
+            .chemistry = screen->chemistry,
+            .value = currents[i]
+        };
+        if (!settings_binding_save_profile_change(&change)) {
+            saved = false;
+            continue;
+        }
+        screen->currents[screen->chemistry][i] = currents[i];
+        if (i == displayed) screen->current_ma = currents[i];
+    }
+    return saved;
+}

@@ -864,11 +864,19 @@ ControlAdcStatus control_adc_scan_balance_taps(
     }
     *frame = (ControlAdcFrame){0};
     frame->cells = cells;
-    if (cells < 1u || cells > 6u) return stop(frame, CONTROL_ADC_BAD_ARGUMENT);
+    const bool naion_only = taps == CONTROL_ADC_TAPS_BALANCE_ONLY_NAION;
+    const bool naion = naion_only || taps == CONTROL_ADC_TAPS_NAION_REQUIRED;
+    const bool balance_only = naion_only || taps == CONTROL_ADC_TAPS_BALANCE_ONLY;
+    const bool detect_cells = balance_only && cells == 0u;
+    if (cells > 6u || (!cells && !detect_cells) ||
+        (balance_only && (cells == 1u || first_active || check || current_step)))
+        return stop(frame, CONTROL_ADC_BAD_ARGUMENT);
     const uint8_t requested_mask = (uint8_t)((1u << cells) - 1u);
-    const bool naion = taps == CONTROL_ADC_TAPS_NAION_REQUIRED;
-    const bool taps_required = naion || taps == CONTROL_ADC_TAPS_REQUIRED;
+    const bool taps_required = naion || balance_only || taps == CONTROL_ADC_TAPS_REQUIRED;
     const uint16_t tap_floor_mv = naion ? NAION_TAP_PRESENT_MV : 2500u;
+    /* Distinguish an undervoltage tap from a disconnected one before locking
+     * the detected count. Never silently drop a measurable low end cell. */
+    const uint16_t absent_below_mv = balance_only ? 300u : tap_floor_mv;
     if (!ready || !adc_ready() || (current_step && !check))
         return stop(frame, CONTROL_ADC_NOT_READY);
     if (!mux_allowed(check, context, 0u)) return unsafe_mux(frame);
@@ -879,7 +887,10 @@ ControlAdcStatus control_adc_scan_balance_taps(
     uint8_t selected_mux = 0u;
     uint8_t current_count = 0u;
     ControlAdcStatus status = CONTROL_ADC_OK;
-    for (unsigned rank = 0u; rank < CONTROL_ADC_SCAN_RANKS; ++rank) {
+    enum { FIRST_CURRENT_RANK = 12u, INPUT_RANK = 13u };
+    const unsigned ranks = balance_only ? INPUT_RANK + 1u : CONTROL_ADC_SCAN_RANKS;
+    for (unsigned rank = 0u; rank < ranks; ++rank) {
+        if (balance_only && rank == FIRST_CURRENT_RANK) continue;
         AdcScanSlot entry = control_scan_slots[rank];
         if (!prepare_scan_mux(&selected_mux, entry.mux, rank, check, context)) {
             status = CONTROL_ADC_MUX_UNSAFE;
@@ -895,22 +906,23 @@ ControlAdcStatus control_adc_scan_balance_taps(
         if (cell < 6u) slot = (ControlAdcChannel)(CONTROL_ADC_CELL1 + cell);
         else if (rank == 12u || rank == 16u || rank == 18u)
             slot = CONTROL_ADC_CURRENT;
-        else if (rank == 13u) slot = CONTROL_ADC_INPUT;
+        else if (rank == INPUT_RANK) slot = CONTROL_ADC_INPUT;
         else if (rank == 15u) slot = CONTROL_ADC_PACK;
         status = acquire_scan_slot(frame, slot, entry.channel,
                                 rank < 12u ? 7u : 6u, use_adc_dma, &raw);
         if (status != CONTROL_ADC_OK) break;
         frame->scan_raw[rank] = raw;
-        if ((naion || cells > 1u) && selected_mux &&
+        if ((balance_only || naion || cells > 1u) && selected_mux &&
             !mux_allowed(check, context, selected_mux)) {
             status = CONTROL_ADC_MUX_UNSAFE;
             break;
         }
-        if (cell < 6u && (naion || cells > 1u || cell < 2u)) {
+        if (cell < 6u && (balance_only || naion || cells > 1u || cell < 2u)) {
             uint16_t cell_mv;
-            if (!balance_tap_mv(raw, cell, tap_floor_mv, &cell_mv) ||
-                (cell >= cells && cell_mv != 0u) ||
-                (cell < cells && taps_required && !cell_mv)) {
+            if (!balance_tap_mv(raw, cell, absent_below_mv, &cell_mv) ||
+                (balance_only && cell_mv && cell_mv < tap_floor_mv) ||
+                (!detect_cells && ((cell >= cells && cell_mv) ||
+                                   (cell < cells && taps_required && !cell_mv)))) {
                 status = value_fault(frame,
                     (ControlAdcValueDetail)(CONTROL_ADC_VALUE_CELL1 + cell), raw);
                 break;
@@ -943,7 +955,7 @@ ControlAdcStatus control_adc_scan_balance_taps(
                     break;
                 }
             }
-        } else if (rank == 13u) {
+        } else if (rank == INPUT_RANK) {
             if (!input_voltage_from_adc(raw, factor_bits[6],
                                         &frame->input_mv) || !frame->input_mv) {
                 status = value_fault(frame, CONTROL_ADC_VALUE_INPUT, raw);
@@ -978,6 +990,22 @@ ControlAdcStatus control_adc_scan_balance_taps(
     if (status != CONTROL_ADC_OK || !mux_allowed(check, context, 0u))
         return stop(frame, status == CONTROL_ADC_OK ?
                     CONTROL_ADC_MUX_UNSAFE : status);
+    if (balance_only) {
+        if (detect_cells) {
+            cells = battery_cell_count(frame->cell_valid_mask);
+            if (cells < 2u)
+                return value_fault(frame, CONTROL_ADC_VALUE_TAP_MASK, frame->cell_valid_mask);
+            frame->cells = cells;
+        } else if (frame->cell_valid_mask != requested_mask)
+            return value_fault(frame, CONTROL_ADC_VALUE_TAP_MASK, frame->cell_valid_mask);
+        for (unsigned i = 0u; i < cells; ++i)
+            frame->unfiltered_cell_mv[i] = frame->cell_mv[i];
+        frame->pack_mv = raw_cell_sum_mv;
+        frame->unfiltered_pack_mv = raw_cell_sum_mv;
+        frame->completed_at_ms = now_ms();
+        frame->status = CONTROL_ADC_OK;
+        return CONTROL_ADC_OK;
+    }
     if (current_count != 3u || !frame->pack_mv || !frame->input_mv)
         return stop(frame, CONTROL_ADC_NOT_READY);
     frame->unfiltered_pack_mv = frame->pack_mv;

@@ -11,7 +11,8 @@ typedef struct {
     char lines[128][96];
     unsigned length[128];
     uint16_t action_fill;
-    uint8_t scroll_y, scroll_height;
+    uint8_t tile_mask, orange_tile_mask;
+    uint8_t scroll_y, scroll_height, battery_width;
 } TextCapture;
 
 static void check_box(void *ctx, uint8_t x, uint8_t y,
@@ -22,6 +23,7 @@ static void check_box(void *ctx, uint8_t x, uint8_t y,
     assert((unsigned)y + height <= 128u);
     if (x == 4u && y == 94u && width == 152u && height == 17u)
         capture->action_fill = color;
+    if (x == 59u && y == 37u && height == 54u) capture->battery_width = width;
     if (x == 158u && width == 2u && color == MENU_INK) {
         capture->scroll_y = y;
         capture->scroll_height = height;
@@ -32,9 +34,12 @@ static void capture_glyph(void *ctx, uint8_t x, uint8_t y, char ascii,
                           UiFont font, uint16_t color)
 {
     (void)font;
-    (void)color;
     TextCapture *capture = ctx;
     assert(x < 160u && y < 128u);
+    if (x >= 59u && x < 93u && y >= 37u && y < 91u && ascii >= '1' && ascii <= '6') {
+        capture->tile_mask |= (uint8_t)(1u << (ascii - '1'));
+        if (color == 0xfe10u) capture->orange_tile_mask |= (uint8_t)(1u << (ascii - '1'));
+    }
     assert(capture->length[y] + 1u < sizeof(capture->lines[y]));
     capture->lines[y][capture->length[y]++] = ascii;
     capture->lines[y][capture->length[y]] = '\0';
@@ -57,6 +62,51 @@ static bool capture_in_area(const TextCapture *capture, const char *needle,
 
 static bool capture_has(const TextCapture *capture, const char *needle)
 { return capture_in_area(capture, needle, 0u, UI_SCREEN_HEIGHT); }
+
+static void check_balance_cell_tiles(void)
+{
+    ProgramScreen screen;
+    program_screen_init(&screen);
+    screen.mode = PROGRAM_MODE_BALANCE_ONLY;
+    screen.cells = 6u;
+    screen.battery = (BatterySample){.pack_valid = true, .pack_mv = 14100u,
+        .cell_valid_mask = 0x0fu, .cell_mv = {3300u, 3300u, 3700u, 3800u}};
+    program_screen_set_program_status(&screen, PROGRAM_STATUS_BALANCING);
+    screen.bleed_mask = 0x0cu;
+    screen.average_bleed_ma = 490u;
+    TextCapture capture;
+    capture_activity(&screen, &capture);
+    assert(capture.battery_width == 34u);
+    assert(capture_has(&capture, "~0.49A"));
+    assert(capture.tile_mask == 0x0fu && capture.orange_tile_mask == 0x0cu);
+    assert(capture_has(&capture, "dV") && capture_has(&capture, "500mV"));
+    assert(!capture_has(&capture, "mAh"));
+    assert(capture_in_area(&capture, "DISCHARGING", 0u, MENU_STATUS_BAR_HEIGHT));
+    screen.page = PROGRAM_SCREEN_CELLS;
+    capture_activity(&screen, &capture);
+    assert(capture_in_area(&capture, "DISCHARGING", 0u, MENU_STATUS_BAR_HEIGHT));
+    assert(capture_in_area(&capture, "dV 500mV", 0u, MENU_STATUS_BAR_HEIGHT));
+    program_screen_set_program_status(&screen, PROGRAM_STATUS_DONE);
+    capture_activity(&screen, &capture);
+    assert(capture.tile_mask == 0x0fu && capture.orange_tile_mask == 0u);
+    assert(!capture_has(&capture, "~0.49A"));
+
+    screen.mode = PROGRAM_MODE_BALANCE;
+    screen.cells = 6u;
+    screen.battery.cell_valid_mask = 0x3fu;
+    screen.battery.cell_mv[4] = 3850u;
+    screen.battery.cell_mv[5] = 3820u;
+    program_screen_set_program_status(&screen, PROGRAM_STATUS_CHARGING);
+    screen.bleed_mask = 0x21u;
+    program_screen_set_moved_mah(&screen, true, 9500u);
+    capture_activity(&screen, &capture);
+    assert(capture.battery_width == 34u);
+    assert(capture.tile_mask == 0x3fu && capture.orange_tile_mask == 0x21u);
+    assert(capture_has(&capture, "9500mAh"));
+    screen.battery.cell_valid_mask &= 0x1fu;
+    capture_activity(&screen, &capture);
+    assert(capture.tile_mask == 0x3fu && capture.orange_tile_mask == 1u);
+}
 
 static void check_activity_telemetry(ProgramScreen *demo)
 {
@@ -984,6 +1034,7 @@ int main(void)
     check_active_ir_visible();
     check_cells_header_alternates();
     check_balance_meter_only();
+    check_balance_cell_tiles();
     ProgramScreen d;
     program_screen_init(&d);
     assert(d.page == PROGRAM_SCREEN_SETUP && d.focus == PROGRAM_FIELD_CURRENT);
@@ -994,7 +1045,7 @@ int main(void)
     capture_activity(&d, &debug_capture);
     assert(!strstr(debug_capture.lines[3], "DBG"));
     assert(strstr(debug_capture.lines[4], "LiPo"));
-    assert(capture_in_area(&debug_capture, "Balance", 38u, 54u));
+    assert(capture_in_area(&debug_capture, "Bal. Charge", 38u, 54u));
     d.mode = PROGRAM_MODE_CHARGE;
     capture_activity(&d, &debug_capture);
     assert(capture_in_area(&debug_capture, "Charge", 38u, 54u));
@@ -1037,7 +1088,7 @@ int main(void)
     assert(capture_in_area(&activity_capture, "READY", 0u, MENU_STATUS_BAR_HEIGHT));
     assert(capture_in_area(&activity_capture, "IN", 18u, 33u));
     assert(capture_in_area(&activity_capture, "LiPo 4S", 18u, 33u));
-    assert(capture_in_area(&activity_capture, "BAL", 18u, 33u));
+    assert(capture_in_area(&activity_capture, "BAC", 18u, 33u));
     assert(strstr(activity_capture.lines[113], "ProgramCells"));
     assert(capture_has(&activity_capture, "START") && activity_capture.action_fill == 0x4eafu);
     assert(!capture_has(&activity_capture, "DEMO"));
@@ -1176,6 +1227,45 @@ int main(void)
     program_screen_key(&d, KEY_ENTER);
     assert(!d.running);
     assert(program_screen_take_action_request(&d) == PROGRAM_ACTION_START);
+    check_render(&d);
+
+    program_screen_init(&d);
+    d.focus = PROGRAM_FIELD_MODE;
+    program_screen_key(&d, KEY_ENTER);
+    program_screen_key(&d, KEY_MINUS);
+    program_screen_key(&d, KEY_MINUS);
+    program_screen_key(&d, KEY_ENTER);
+    assert(d.mode == PROGRAM_MODE_BALANCE_ONLY && d.focus == PROGRAM_FIELD_MODE);
+    capture_activity(&d, &cell_capture);
+    assert(capture_in_area(&cell_capture, "Bal. Only", 38u, 54u));
+    assert(capture_has(&cell_capture, "Auto"));
+    const BatterySample detected_pack = {.cell_valid_mask = 0x07u,
+                                         .cell_mv = {3700u, 3700u, 3700u}};
+    program_screen_set_battery(&d, &detected_pack);
+    capture_activity(&d, &cell_capture);
+    assert(capture_has(&cell_capture, "3S (11.1V)"));
+    assert(program_screen_cell_count(&d) == 3u && d.cells == 4u);
+    program_screen_key(&d, KEY_PLUS);
+    assert(d.focus == PROGRAM_FIELD_CHEMISTRY);
+    program_screen_key(&d, KEY_MINUS);
+    assert(d.focus == PROGRAM_FIELD_MODE);
+    d.focus = PROGRAM_FIELD_CELLS;
+    program_screen_key(&d, KEY_ENTER);
+    assert(!d.editing && d.cells == 4u);
+    d.focus = PROGRAM_FIELD_MODE;
+    check_render(&d);
+    program_screen_key(&d, KEY_MINUS);
+    assert(d.page == PROGRAM_SCREEN_ACTIVITY);
+    program_screen_key(&d, KEY_ENTER);
+    assert(program_screen_take_action_request(&d) == PROGRAM_ACTION_START);
+    program_screen_set_program_status(&d, PROGRAM_STATUS_BALANCING);
+    assert(d.running);
+    capture_activity(&d, &cell_capture);
+    assert(capture_has(&cell_capture, "DISCHARGING"));
+    assert(capture_has(&cell_capture, "BAO"));
+    assert(!capture_has(&cell_capture, "mAh"));
+    program_screen_key(&d, KEY_ENTER);
+    assert(program_screen_take_action_request(&d) == PROGRAM_ACTION_STOP);
     check_render(&d);
     return 0;
 }

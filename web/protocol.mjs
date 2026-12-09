@@ -5,8 +5,9 @@ const legacyModel = "100198";
 export const commands = Object.freeze({identity: 0x57, snapshot: 0x70, status: 0x55, program: 0x5f, wizard: 0x60, resistance: 0x79, programOptions: 0x7a, start: 0x05, stop: 0xfe});
 
 const ranges = (min, max, step, initial) => ({min, max, step, initial});
-const lithiumModes = ["balance", "charge", "storage", "discharge"];
-const lithiumCodes = ["balance", "charge", "discharge", "storage"];
+export const balanceOnly = "balanceOnly";
+const lithiumModes = ["balance", "charge", balanceOnly, "storage", "discharge"];
+const lithiumCodes = ["balance", "charge", "discharge", "storage", null, null, balanceOnly];
 const lithium = (name, charge, storage, discharge) => ({
   name, cells: [1, 2, 3, 4, 5, 6], defaultCells: 4, charge, storage, discharge,
   modes: lithiumModes, codes: lithiumCodes, minCharge: 100,
@@ -14,7 +15,7 @@ const lithium = (name, charge, storage, discharge) => ({
 const nickel = name => ({
   name, cells: Array.from({length: 15}, (_, index) => index + 1), defaultCells: 6,
   charge: ranges(-12, -3, 1, -6), discharge: ranges(600, 1000, 100, 900),
-  modes: ["charge", "repeak", "cycleCD", "cycleDC", "discharge"],
+  modes: ["charge", "discharge", "repeak", "cycleCD", "cycleDC"],
   codes: ["charge", null, "discharge", "repeak", "cycleCD", "cycleDC"], minCharge: 200, deltaPeak: true,
 });
 
@@ -60,12 +61,14 @@ export function batteryPercent(reading, selectedProgram) {
 }
 
 const modeLabels = {
-  charge: "Charge", balance: "Balance", storage: "Storage", discharge: "Discharge", repeak: "Re-Peak",
+  [balanceOnly]: "Balance Only",
+  charge: "Charge", balance: "Balance Charge", storage: "Storage", discharge: "Discharge", repeak: "Re-Peak",
   cycleCD: "Cycle C → D", cycleDC: "Cycle D → C", agm: "AGM", cold: "Cold",
 };
 export const modeLabel = (profile, mode) => profile.name === "Pb" && mode === "charge" ? "Normal" : modeLabels[mode];
 
 export function programFields(chemistry, mode) {
+  if (mode === balanceOnly) return [];
   const field = (id, label, range, unit, divisor, digits) => ({id, label, range, unit, divisor, digits});
   if (chemistry === dcPower) return [
     field("target", "Output voltage", dcVoltage, "V", 1000, 1),
@@ -98,8 +101,9 @@ export function programFields(chemistry, mode) {
 
 const running = 10;
 const workStates = {1: running, 2: 0, 3: 6, 4: 9};
-export const states = ["Ready", "Starting", "Charging", "Discharging", "Stopping", "Resting", "Complete", "Stopped", "Start rejected", "Fault", "Program running"];
-export const isActive = state => state === running || (state >= 1 && state <= 5);
+export const balancing = 11;
+export const states = ["Ready", "Starting", "Charging", "Discharging", "Stopping", "Resting", "Complete", "Stopped", "Start rejected", "Fault", "Program running", "Balancing"];
+export const isActive = state => state === running || state === balancing || (state >= 1 && state <= 5);
 export const canStart = state => [0, 6, 7].includes(state);
 const faultNames = {
   1: "Input voltage too low", 2: "Input voltage too high", 3: "Battery disconnected",
@@ -121,11 +125,25 @@ function inRange(value, range) {
   return Number.isInteger(value) && value >= range.min && value <= range.max && (value - range.min) % range.step === 0;
 }
 
-export function startProgram({chemistry, cells, mode, values, programOptions}) {
+export function detectedCellCount(cells) {
+  if (!cells?.length || cells.length > 6) return 0;
+  const gap = cells.findIndex(mv => !mv);
+  return gap < 0 ? cells.length : cells.slice(gap).some(Boolean) ? 0 : gap;
+}
+
+export function startProgram({chemistry, cells, mode, values, programOptions, balanceOnlySupported}) {
   const profile = profiles[chemistry];
   const dc = chemistry === dcPower;
   if (!profile || (!dc && (!profile.cells.includes(cells) || !profile.modes.includes(mode))))
     throw new Error("Check the battery type, cell count and mode.");
+  if (mode === balanceOnly) {
+    if (cells < 2) throw new Error("Balance Only requires at least two cells.");
+    if (!balanceOnlySupported) throw new Error("Update B6neo Open to run Balance Only.");
+    const body = new Uint8Array(16);
+    body.set([1, chemistry, cells, profile.codes.indexOf(mode)]);
+    body[14] = 1;
+    return {command: commands.start, body};
+  }
   const fields = programFields(chemistry, mode);
   for (const {id, range, label} of fields) {
     if (!inRange(values[id], range)) throw new Error(`${label} is outside its allowed range.`);
@@ -271,6 +289,8 @@ export function program(body) {
   if (!profile?.codes) return null;
   const mode = profile.codes[body.getUint8(4)];
   return {chemistry, cells: body.getUint8(3), mode, label: modeLabel(profile, mode),
+    balanceOnlySupported: Boolean(body.getUint8(7) & 1),
+    balanceOnlyMultiChemistry: Boolean(body.getUint8(7) & 2),
     chargeCurrent: body.getUint8(5) * 100, dischargeCurrent: body.getUint8(6) * 100};
 }
 

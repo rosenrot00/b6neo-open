@@ -70,6 +70,7 @@ SOURCES = (
     HERE / "discharge_controller.c",
     HERE / "charge_control.c",
     HERE / "charge_controller.c",
+    HERE / "balance_only.c",
     HERE / "nickel_device.c",
     HERE / "resistance_math.c",
     HERE / "resistance_baseline.c",

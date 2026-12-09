@@ -12,6 +12,17 @@ typedef struct {
     uint16_t cell_mv[6];
 } BatterySample;
 
+/* A valid series connection starts at C1 and has no missing taps. */
+static inline uint8_t battery_cell_count(uint8_t mask)
+{
+    uint8_t cells = 0u;
+    while (mask & 1u) {
+        ++cells;
+        mask >>= 1u;
+    }
+    return !mask && cells <= 6u ? cells : 0u;
+}
+
 enum {
     BATTERY_UPDATE_IDLE_OUTPUT_MAX_MV = 2500u,
     BATTERY_UPDATE_IDLE_CELL_MAX_MV = 300u,

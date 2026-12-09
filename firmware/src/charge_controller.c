@@ -251,8 +251,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
     uint16_t max_input_power_w, ProgramRunLimits limits,
     const SourceStatusPdPort *pd_port,
     const ResistanceBaseline *idle_baseline,
-    ProgramRunUiStep ui_step, void *ui_context,
-    ProgramRunReport *report)
+    const ProgramRunUi *ui, ProgramRunReport *report)
 {
     PowerStage stage = {0};
     ChargeRankLoop rank_loop = {.stage = &stage};
@@ -631,17 +630,22 @@ ProgramRunResult run_charge_program(bool hardware_time,
     bool first_active_scan = true;
     uint32_t holding_dwell_started = 0u;
     for (;;) {
-        now = monotonic_ms();
-        if (policy.holding_phase == CHARGE_HOLDING_OFF)
-            report->elapsed_ms = now - policy.started_ms;
-        if (program_enter_stop_requested(keys_raw_pressed()) ||
-            usb_program_stop_requested()) {
+        const uint8_t keys = keys_raw_pressed();
+        if (program_enter_stop_requested(keys) || usb_program_stop_requested()) {
             result = PROGRAM_RUN_STOPPED;
             break;
         }
-        if ((uint32_t)(now - policy.last_sample_ms) <
-            (first_active_scan ? 1u : 10u)) continue;
-        if ((uint32_t)(now - policy.last_sample_ms) > 15u) {
+        now = monotonic_ms();
+        if (policy.holding_phase == CHARGE_HOLDING_OFF)
+            report->elapsed_ms = now - policy.started_ms;
+        const uint32_t interval_ms = first_active_scan ? 1u : 10u;
+        const uint32_t elapsed_ms = now - policy.last_sample_ms;
+        if (elapsed_ms < interval_ms) {
+            if (program_run_poll_ui(ui, keys, now, interval_ms - elapsed_ms)) continue;
+            report->reason = RUN_REASON_DISPLAY;
+            break;
+        }
+        if (elapsed_ms > 15u) {
             report->reason = RUN_REASON_TICK_LATE;
             break;
         }
@@ -762,15 +766,17 @@ ProgramRunResult run_charge_program(bool hardware_time,
             }
             policy.control = restart_control;
         }
+        report->bleed_mask = 0u;
         if (!holding && cell_feedback && cells > 1u) {
             const uint8_t phase = (uint8_t)(((now - policy.started_ms) / 10u) % 100u);
-            const uint8_t mask = balancer_lithium_duty_mask(chemistry, frame.cell_mv, cells,
-                target_cell_mv, storage, policy.last_charge_ma,
+            const ChargeBalanceOutput balance = balancer_lithium_step(chemistry,
+                frame.cell_mv, cells, target_cell_mv, storage, policy.last_charge_ma,
                 thermal->temperature_decic, phase);
-            if (mask && !power_stage_charge_balance(&stage, mask, now)) {
+            if (balance.active_mask && !power_stage_charge_balance(&stage, balance.active_mask, now)) {
                 report->reason = RUN_REASON_BALANCER;
                 break;
             }
+            report->bleed_mask = balance.selected_mask;
         }
         rank_loop.stage_sample = stage_feedback(&frame);
         rank_loop.feedback = feedback;
@@ -793,13 +799,13 @@ ProgramRunResult run_charge_program(bool hardware_time,
                 ramping ? RUN_LIMIT_RAMP : RUN_LIMIT_SETPOINT
         };
         uint16_t new_current_ma = 0u;
-        if (ui_step && !ui_step(ui_context, keys_raw_pressed(),
-                                &frame, monotonic_ms(),
-                                report->moved_mah, report, &new_current_ma)) {
+        if (ui && ui->update &&
+            !ui->update(ui->context, &frame, monotonic_ms(), report, &new_current_ma)) {
             report->reason = RUN_REASON_DISPLAY;
             break;
         }
-        if (new_current_ma) (void)charge_control_retarget(&policy, new_current_ma);
+        if (new_current_ma && charge_control_retarget(&policy, new_current_ma))
+            report->live_charge_ma = new_current_ma;
         if (!holding && stage.qualified_current_ma != policy.target_current_ma)
             (void)power_stage_track_current(&stage, policy.target_current_ma,
                 frame.unfiltered_current_peak_ma > frame.current_ma ?
@@ -807,6 +813,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
     }
 
 finish:
+    report->bleed_mask = 0u;
     if (!power_stage_stop(&stage) || !board_safe_check()) {
         report->reason = RUN_REASON_OFF_FAULT;
         report->fault_code = CHARGER_FAULT_POWER_STAGE;

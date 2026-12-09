@@ -1,5 +1,6 @@
 import {
-  HID_FILTER, HidTransport, commands, profiles, dcPower, modeLabel, programFields, states, isActive, canStart, faultMessage,
+  HID_FILTER, HidTransport, commands, profiles, dcPower, balanceOnly, balancing, detectedCellCount,
+  modeLabel, programFields, states, isActive, canStart, faultMessage,
   startProgram, readProgramOptions, identifyTelemetry, readTelemetry, readResistance, program, assertAck, batteryPercent,
 } from "./protocol.mjs";
 import {installFirmwareDialog} from "./firmware-dialog.mjs";
@@ -38,7 +39,7 @@ const formatters = [0, 1, 2, 3].map(digits => new Intl.NumberFormat("en", {
 }));
 const number = (value, digits) => formatters[digits].format(value);
 const volts = (mv, digits = 3) => mv ? number(mv / 1000, digits) : "—";
-const mode = () => modeSelect.value;
+const mode = () => Number(typeSelect.value) === dcPower ? null : modeSelect.value;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const pollInterval = 1000;
 const liveWindow = 120000;
@@ -149,25 +150,45 @@ function renderFacts(id, facts) {
   }));
 }
 
+function balanceOnlySupported() {
+  const current = session?.program;
+  return Boolean(current?.balanceOnlySupported &&
+    (Number(typeSelect.value) === 0 || current.balanceOnlyMultiChemistry));
+}
+
+function setupCellCount() {
+  return mode() === balanceOnly ? detectedCellCount(lastReading?.cells) : Number(cellSelect.value);
+}
+
 function renderProgram(running) {
   const profile = profiles[Number(typeSelect.value)];
   const dc = Number(typeSelect.value) === dcPower;
-  const name = dc ? profile.name : profile.name + " " + cellSelect.value + "S";
+  const autoCells = mode() === balanceOnly;
+  const cells = setupCellCount();
+  const name = !dc && cells ? profile.name + " " + cells + "S" : profile.name;
+  cellSelect.hidden = autoCells;
+  $("detected-series").hidden = !autoCells;
+  text("detected-series-option", cells ? cells + "S (auto)" : "Auto");
   const facts = dc ? [] : [["Mode", modeLabel(profile, mode())]];
   facts.push(...fields.map(field => [field.label, settingValue(field)]));
   text("setup-name", name);
   renderFacts("setup-facts", facts);
-  const needsUpdate = session && dc && !session.programOptions;
-  const updateHint = "Update B6neo Open to run DC Power over USB.";
+  const needsUpdate = session && (dc && !session.programOptions ||
+    mode() === balanceOnly && !balanceOnlySupported());
+  const updateHint = dc ? "Update B6neo Open to run DC Power over USB."
+    : "Update B6neo Open to run Balance Only.";
+  const needMoreCells = autoCells && cells < 2;
+  const cellsHint = "Connect a balance plug with 2–6 cells.";
   const cycleHint = session && !session.programOptions && fields.some(field => field.id === "cycle-rest");
-  text("setup-hint", needsUpdate ? updateHint : cycleHint ? "This firmware uses the cycle settings saved on the B6neo."
+  text("setup-hint", needsUpdate ? updateHint : needMoreCells ? cellsHint
+    : cycleHint ? "This firmware uses the cycle settings saved on the B6neo."
     : running ? "Settings for the next run." : "Settings are sent to the B6neo when you press Start.");
-  $("activity-setup-hint").hidden = !needsUpdate || running;
-  text("activity-setup-hint", updateHint);
+  $("activity-setup-hint").hidden = (!needsUpdate && !needMoreCells) || running;
+  text("activity-setup-hint", needsUpdate ? updateHint : cellsHint);
   text("activity-program-title", running ? "Running program" : "Selected program");
   const dcOutput = lastReading?.signedCurrent && lastReading.state === 10;
   const live = running && !dcOutput ? session?.program : null;
-  const liveName = live ? profiles[live.chemistry].name + " " + live.cells + "S" : "";
+  const liveName = live ? profiles[live.chemistry].name + (live.cells ? " " + live.cells + "S" : "") : "";
   const liveSummary = dcOutput ? "DC Power" : live ? [liveName, live.label].filter(Boolean).join(" / ") : "";
   const activeName = dcOutput ? "DC Power" : liveName || "On the B6neo";
   const activeFacts = live?.label ? [["Mode", live.label]] : [];
@@ -215,7 +236,10 @@ function renderControls() {
   const control = connected && session.extended && !action && !measuring;
   const dc = Number(typeSelect.value) === dcPower;
   const hasProgramOptions = Boolean(session?.programOptions);
-  const ready = control && lastReading?.signedCurrent && canStart(state) && (!dc || hasProgramOptions);
+  const balanceReady = mode() !== balanceOnly ||
+    (balanceOnlySupported() && setupCellCount() >= 2);
+  const ready = control && lastReading?.signedCurrent && canStart(state) &&
+    (!dc || hasProgramOptions) && balanceReady;
   $("connection").dataset.kind = connected && lastReading ? "live" : "";
   text("connection-label", connecting ? "Connecting…" : !connected ? "Disconnected" :
     lastReading ? "Connected" : "No readings");
@@ -261,7 +285,7 @@ function renderControls() {
 function renderTelemetry() {
   const reading = lastReading;
   const state = reading?.state;
-  const flow = reading?.signedCurrent && state !== 10 ? Math.sign(reading.current) : 0;
+  const flow = reading?.signedCurrent && state !== 10 && state !== balancing ? Math.sign(reading.current) : 0;
   const status = state === 10 && reading?.signedCurrent ? "DC output on" : states[state];
   $("activity-bar").dataset.kind = state === 2 ? "charge" : state === 3 ? "discharge" :
     state === 8 || state === 9 ? "error" : canStart(state) ? "ready" : "";
@@ -269,7 +293,7 @@ function renderTelemetry() {
   const dc = reading?.signedCurrent && state === 10 || session?.programOptions?.dcSelected;
   text("output-voltage-label", dc ? "Output voltage" : "Battery voltage");
   text("output-current-label", dc ? "Output current" : "Battery current");
-  $("capacity-row").hidden = Boolean(dc);
+  $("capacity-row").hidden = Boolean(dc) || state === balancing || session?.program?.mode === balanceOnly;
   $("output-side").classList.toggle("dc-output", Boolean(dc));
   const percent = dc ? null : batteryPercent(reading, session?.program);
   const level = percent == null ? "--%" : percent + "%";
@@ -459,7 +483,8 @@ async function attach(device) {
     if (!draftEdited && options?.dcSelected) {
       typeSelect.value = dcPower;
       updateSetup({values: {target: options.dcVoltage, "current-setpoint": options.dcCurrent}});
-    } else if (!draftEdited && selected && profiles[selected.chemistry].cells.includes(selected.cells)) {
+    } else if (!draftEdited && selected &&
+      (selected.mode === balanceOnly || profiles[selected.chemistry].cells.includes(selected.cells))) {
       typeSelect.value = selected.chemistry;
       updateSetup({cells: selected.cells, selectedMode: selected.mode, values: {
         "current-setpoint": selected.mode === "discharge" ? selected.dischargeCurrent : selected.chargeCurrent,
@@ -499,7 +524,7 @@ async function run(command, body) {
       await refresh(active);
       if (session !== active || lastReading.fault) return;
       const state = lastReading.state;
-      if (starting ? [2, 3, 6, 10].includes(state) : canStart(state)) {
+      if (starting ? [2, 3, 6, 10, balancing].includes(state) : canStart(state)) {
         feedback("");
         return;
       }
@@ -702,8 +727,9 @@ form.addEventListener("submit", event => {
   if ($("start").disabled || $("view-activity").hidden) return;
   try {
     const values = Object.fromEntries(fields.map(field => [field.id, field.input.disabled ? field.range.initial : Math.round(field.input.valueAsNumber * field.divisor)]));
-    const {command, body} = startProgram({chemistry: Number(typeSelect.value), cells: Number(cellSelect.value),
-      mode: mode(), values, programOptions: session?.programOptions});
+    const {command, body} = startProgram({chemistry: Number(typeSelect.value), cells: setupCellCount(),
+      mode: mode(), values, programOptions: session?.programOptions,
+      balanceOnlySupported: balanceOnlySupported()});
     void run(command, body);
   } catch (error) {
     feedback(error.message, true);

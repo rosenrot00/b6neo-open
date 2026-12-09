@@ -74,6 +74,9 @@ typedef struct {
     uint32_t moved_mah;
     uint32_t charged_mah, discharged_mah;
     bool capacity_valid;
+    uint8_t bleed_mask;
+    uint16_t average_bleed_ma;
+    uint8_t balance_pulse_mask, balance_pulse_ms, balance_cycle_ms;
     bool ir_valid;
     uint16_t ir_cell_mohm;
     uint8_t ir_cell_mask;
@@ -85,6 +88,7 @@ typedef struct {
     bool nickel_rest;
     bool dc_output_enabled;
     RunCurrent run_current;
+    uint16_t live_charge_ma, live_discharge_ma; /* Accepted user setpoints. */
     uint8_t adc_value_detail;
     uint8_t adc_repeat_count;
     uint16_t adc_value_raw;
@@ -93,13 +97,24 @@ typedef struct {
     uint16_t adc_current_raw_triplet[3];
 } ProgramRunReport;
 
-/* Called after each valid active ADC frame and successful stage update.
- * It may stream one display strip between regulator frames. Returning false
- * stops and disarms the output. A nonzero new_current_ma requests
- * an in-session target; the next report acknowledges the accepted target. */
-typedef bool (*ProgramRunUiStep)(void *context, uint8_t raw_keys,
-    const ControlAdcFrame *frame, uint32_t now_ms, uint32_t moved_mah,
-    const ProgramRunReport *report, uint16_t *new_current_ma);
+typedef struct {
+    void *context;
+    /* Publish a valid ADC frame and stage update. A nonzero new_current_ma
+     * requests an in-session setpoint. */
+    bool (*update)(void *context, const ControlAdcFrame *frame, uint32_t now_ms,
+                   const ProgramRunReport *report, uint16_t *new_current_ma);
+    /* Advance input and display work between control updates. */
+    bool (*poll)(void *context, uint8_t raw_keys, uint32_t now_ms);
+} ProgramRunUi;
+
+/* Leave the last two timer ticks for the controller. Returning false lets
+ * the caller stop and disarm the output before reporting a display fault. */
+static inline bool program_run_poll_ui(const ProgramRunUi *ui, uint8_t raw_keys,
+                                       uint32_t now_ms, uint32_t remaining_ms)
+{
+    return remaining_ms < 3u || !ui || !ui->poll ||
+           ui->poll(ui->context, raw_keys, now_ms);
+}
 
 bool program_enter_stop_requested(uint8_t pressed);
 
@@ -167,7 +182,6 @@ ProgramRunResult run_discharge_program(bool hardware_time,
     bool resistance_only,
     uint8_t input_source, uint16_t min_input_mv, ProgramRunLimits limits,
     const ResistanceBaseline *idle_baseline,
-    ProgramRunUiStep ui_step, void *ui_context,
-    ProgramRunReport *report);
+    const ProgramRunUi *ui, ProgramRunReport *report);
 
 #endif

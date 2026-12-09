@@ -642,8 +642,7 @@ ProgramRunResult run_discharge_program(bool hardware_time,
     bool resistance_only,
     uint8_t input_source, uint16_t min_input_mv, ProgramRunLimits limits,
     const ResistanceBaseline *idle_baseline,
-    ProgramRunUiStep ui_step, void *ui_context,
-    ProgramRunReport *report)
+    const ProgramRunUi *ui, ProgramRunReport *report)
 {
     PowerStage stage = {0};
     ProgramRunResult result = PROGRAM_RUN_REJECTED;
@@ -841,19 +840,22 @@ ProgramRunResult run_discharge_program(bool hardware_time,
     result = PROGRAM_RUN_FAULT;
     report->reason = RUN_REASON_RUNNING;
     for (;;) {
-        now = monotonic_ms();
-        report->elapsed_ms = now - policy.started_ms;
-        uint8_t pressed = keys_raw_pressed();
-        if (program_enter_stop_requested(pressed) ||
-            usb_program_stop_requested()) {
+        const uint8_t keys = keys_raw_pressed();
+        if (program_enter_stop_requested(keys) || usb_program_stop_requested()) {
             result = PROGRAM_RUN_STOPPED;
             report->reason = RUN_REASON_NONE;
             break;
         }
-        if ((uint32_t)(now - policy.last_sample_ms) <
-                DISCHARGE_SAMPLE_INTERVAL_MS) continue;
-        if ((uint32_t)(now - policy.last_sample_ms) >
-                DISCHARGE_SAMPLE_LATE_MS) {
+        now = monotonic_ms();
+        report->elapsed_ms = now - policy.started_ms;
+        const uint32_t elapsed_ms = now - policy.last_sample_ms;
+        if (elapsed_ms < DISCHARGE_SAMPLE_INTERVAL_MS) {
+            if (program_run_poll_ui(ui, keys, now, DISCHARGE_SAMPLE_INTERVAL_MS - elapsed_ms))
+                continue;
+            report->reason = RUN_REASON_DISPLAY;
+            break;
+        }
+        if (elapsed_ms > DISCHARGE_SAMPLE_LATE_MS) {
             report->reason = RUN_REASON_TICK_LATE;
             break;
         }
@@ -947,14 +949,15 @@ ProgramRunResult run_discharge_program(bool hardware_time,
                 policy.requested_ma != goal_ma ? RUN_LIMIT_RAMP : RUN_LIMIT_SETPOINT
         };
         uint16_t new_current_ma = 0u;
-        if (ui_step && !ui_step(ui_context, keys_raw_pressed(),
-                                &frame, monotonic_ms(),
-                                policy.moved_mah, report, &new_current_ma)) {
+        if (ui && ui->update &&
+            !ui->update(ui->context, &frame, monotonic_ms(), report, &new_current_ma)) {
             report->reason = RUN_REASON_DISPLAY;
             break;
         }
-        if (discharge_control_target_valid(new_current_ma))
+        if (discharge_control_target_valid(new_current_ma)) {
             policy.live_target_ma = new_current_ma;
+            report->live_discharge_ma = new_current_ma;
+        }
         if (policy.live_target_ma && policy.live_target_ma != policy.target_ma &&
             policy.requested_ma <= policy.live_target_ma &&
             power_stage_track_current(&stage, policy.live_target_ma, frame.current_ma))

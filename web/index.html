@@ -42,7 +42,12 @@
             </div>
             <div class="setting" id="series-setting">
               <label for="series">Cells</label>
-              <div class="setting-control"><select id="series" name="cells"></select></div>
+              <div class="setting-control">
+                <select id="series" name="cells"></select>
+                <select id="detected-series" aria-label="Detected cells" disabled hidden>
+                  <option id="detected-series-option">Auto</option>
+                </select>
+              </div>
             </div>
             <div class="setting" id="mode-setting">
               <label for="mode">Mode</label>

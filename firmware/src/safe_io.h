@@ -8,6 +8,15 @@
  * counter disabled, and the four PWM pins returned to inputs when supported.
  * Safe before .data/.bss setup and on every fatal or update exit path. */
 void safe_io_disarm(void);
+
+static inline uint32_t balance_port_b(uint8_t mask)
+{ return ((mask & 0x1Cu) >> 2u) | ((mask & 0x20u) << 5u); }
+
+static inline uint32_t balance_port_c(uint8_t mask)
+{ return (mask & 3u) << 4u; }
+
+/* Change only the bleed latches, with the converter hard-off throughout. */
+bool board_balance_only_set(uint8_t previous_mask, uint8_t next_mask);
 /* Reset-handler entry point; safe to call before .data/.bss initialization. */
 void board_safe_boot(void);
 /* Readback check of HARD_OFF only. The caller must fail closed when false.

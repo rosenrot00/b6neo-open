@@ -4,12 +4,25 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "lithium_logic.h"
+#include "error_messages.h"
 
 enum { BALANCER_MAX_CELLS = 6u };
 
-/* The lithium charge scheduler uses a 100-step window. The caller controls
- * the timing and applies the output mask. */
-uint8_t balancer_lithium_duty_mask(LithiumChemistry chemistry,
+/* Total estimated current through the enabled bleed resistors while on. */
+uint16_t balancer_bleed_current_ma(const uint16_t cell_mv[BALANCER_MAX_CELLS],
+                                   uint8_t mask);
+
+/* Select only higher cells, using voltages measured with the bleeds off. */
+ChargerFault balancer_only_mask(LithiumChemistry chemistry,
+    const uint16_t cell_mv[BALANCER_MAX_CELLS],
+    uint8_t cells, uint8_t valid_mask, uint8_t selected, uint8_t *mask);
+
+typedef struct {
+    uint8_t selected_mask, active_mask;
+} ChargeBalanceOutput;
+
+/* The selected cells remain visible during the off part of the duty window. */
+ChargeBalanceOutput balancer_lithium_step(LithiumChemistry chemistry,
     const uint16_t cell_mv[6], uint8_t cells,
     uint16_t target_mv, bool storage, uint16_t charge_ma, int16_t temperature_decic,
     uint8_t phase);

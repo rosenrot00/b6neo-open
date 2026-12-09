@@ -14,7 +14,6 @@ ProgramRunResult run_charge_program(bool hardware_time,
     uint16_t max_input_power_w, ProgramRunLimits limits,
     const SourceStatusPdPort *pd_port,
     const ResistanceBaseline *idle_baseline,
-    ProgramRunUiStep ui_step, void *ui_context,
-    ProgramRunReport *report);
+    const ProgramRunUi *ui, ProgramRunReport *report);
 
 #endif

@@ -46,11 +46,12 @@ static const Range lithium_ranges[BATTERY_CHEM_COUNT][3] = {
                         100, NAION_DISCHARGE_DEFAULT_MV}}
 };
 static const ProgramMode lithium_modes[] = {
-    PROGRAM_MODE_BALANCE, PROGRAM_MODE_CHARGE, PROGRAM_MODE_STORAGE, PROGRAM_MODE_DISCHARGE
+    PROGRAM_MODE_BALANCE, PROGRAM_MODE_CHARGE, PROGRAM_MODE_BALANCE_ONLY,
+    PROGRAM_MODE_STORAGE, PROGRAM_MODE_DISCHARGE
 };
 static const ProgramMode nickel_modes[] = {
-    PROGRAM_MODE_CHARGE, PROGRAM_MODE_REPEAK, PROGRAM_MODE_CYCLE_CD,
-    PROGRAM_MODE_CYCLE_DC, PROGRAM_MODE_DISCHARGE
+    PROGRAM_MODE_CHARGE, PROGRAM_MODE_DISCHARGE, PROGRAM_MODE_REPEAK,
+    PROGRAM_MODE_CYCLE_CD, PROGRAM_MODE_CYCLE_DC
 };
 static const ProgramMode lead_modes[] = {
     PROGRAM_MODE_PB_NORMAL, PROGRAM_MODE_PB_AGM, PROGRAM_MODE_PB_COLD, PROGRAM_MODE_DISCHARGE
@@ -83,9 +84,16 @@ static bool cycle_fields(const ProgramScreen *screen)
 static bool repeak_fields(const ProgramScreen *screen)
 { return nickel(screen) && screen->mode == PROGRAM_MODE_REPEAK; }
 
+uint8_t program_screen_cell_count(const ProgramScreen *screen)
+{
+    return screen->mode == PROGRAM_MODE_BALANCE_ONLY && !screen->dc_power_selected ?
+        battery_cell_count(screen->battery.cell_valid_mask) : screen->cells;
+}
+
 static unsigned program_field_count(const ProgramScreen *screen)
 {
     if (screen->dc_power_selected) return 3u;
+    if (screen->mode == PROGRAM_MODE_BALANCE_ONLY) return 3u;
     if (screen->page == PROGRAM_SCREEN_LIMITS) return 4u;
     if (cycle_fields(screen)) return 7u;
     return storage_currents(screen) || repeak_fields(screen) ? 6u : 5u;
@@ -166,7 +174,10 @@ static unsigned group(const ProgramScreen *screen)
 
 static const ProgramMode *modes(const ProgramScreen *screen, unsigned *count)
 {
-    if (lithium(screen)) { *count = 4u; return lithium_modes; }
+    if (lithium(screen)) {
+        *count = sizeof lithium_modes / sizeof lithium_modes[0];
+        return lithium_modes;
+    }
     if (nickel(screen)) { *count = 5u; return nickel_modes; }
     *count = 4u;
     return lead_modes;
@@ -232,7 +243,8 @@ static bool valid_profile(BatteryChemistry chemistry,
 static const char *mode_name(ProgramMode mode)
 {
     switch (mode) {
-    case PROGRAM_MODE_BALANCE: return "Balance";
+    case PROGRAM_MODE_BALANCE: return "Balance Charge";
+    case PROGRAM_MODE_BALANCE_ONLY: return "Balance Only";
     case PROGRAM_MODE_CHARGE: return "Charge";
     case PROGRAM_MODE_STORAGE: return "Storage";
     case PROGRAM_MODE_DISCHARGE: return "Discharge";
@@ -301,12 +313,15 @@ static bool program_busy(const ProgramScreen *screen)
 { return screen->program_status == PROGRAM_STATUS_STARTING ||
          screen->program_status == PROGRAM_STATUS_CHARGING ||
          screen->program_status == PROGRAM_STATUS_DISCHARGING ||
+         screen->program_status == PROGRAM_STATUS_BALANCING ||
          screen->program_status == PROGRAM_STATUS_REST ||
          screen->program_status == PROGRAM_STATUS_STOPPING ||
          screen->program_status == PROGRAM_STATUS_DC_ON; }
 
 static bool locked(const ProgramScreen *screen, unsigned field)
 {
+    if (field == PROGRAM_FIELD_CELLS && screen->mode == PROGRAM_MODE_BALANCE_ONLY)
+        return true;
     if (program_busy(screen)) {
         if (!screen->run_current.min_ma || screen->live_current_pending)
             return true;
@@ -336,6 +351,7 @@ static void load_profile(ProgramScreen *screen)
     if (screen->page == PROGRAM_SCREEN_SETUP &&
         program_field_at(screen, program_field_position(screen, screen->focus)) != screen->focus)
         screen->focus = screen->dc_power_selected ? PROGRAM_EXTRA_FIELD_DC_CURRENT :
+            screen->mode == PROGRAM_MODE_BALANCE_ONLY ? PROGRAM_FIELD_MODE :
             cycle_fields(screen) ? PROGRAM_EXTRA_FIELD_LIMITS : PROGRAM_FIELD_CURRENT;
 }
 
@@ -725,6 +741,7 @@ static void queue_action(ProgramScreen *screen)
     switch (screen->program_status) {
     case PROGRAM_STATUS_CHARGING:
     case PROGRAM_STATUS_DISCHARGING:
+    case PROGRAM_STATUS_BALANCING:
     case PROGRAM_STATUS_REST:
     case PROGRAM_STATUS_DC_ON:
     case PROGRAM_STATUS_STARTING:
@@ -752,7 +769,7 @@ ProgramActionRequest program_screen_take_action_request(ProgramScreen *screen)
 
 void program_screen_set_program_status(ProgramScreen *screen, ProgramStatus status)
 {
-    if (!screen || status > PROGRAM_STATUS_DC_ON) return;
+    if (!screen || status > PROGRAM_STATUS_BALANCING) return;
     const bool fault = status == PROGRAM_STATUS_REJECTED || status == PROGRAM_STATUS_FAULT;
     if (screen->fault_pending) return;
     const bool was_busy = program_busy(screen);
@@ -780,10 +797,13 @@ void program_screen_set_program_status(ProgramScreen *screen, ProgramStatus stat
     }
     screen->running = status == PROGRAM_STATUS_CHARGING ||
                  status == PROGRAM_STATUS_DISCHARGING ||
+                 status == PROGRAM_STATUS_BALANCING ||
                  status == PROGRAM_STATUS_REST ||
                  status == PROGRAM_STATUS_STOPPING || status == PROGRAM_STATUS_DC_ON;
     if (previous != status) screen->action_request = PROGRAM_ACTION_NONE;
     if (previous != status) {
+        screen->bleed_mask = 0u;
+        screen->average_bleed_ma = 0u;
         screen->editing = false;
         screen->live_current_pending = false;
         screen->live_current_queued = false;
@@ -1036,9 +1056,17 @@ static void format_field(const ProgramScreen *screen, unsigned field,
         (void)format_text(out, size, "%s", chemistry_names[
             screen->dc_power_selected ? DC_POWER_OPTION : (unsigned)screen->chemistry]);
         break;
-    case PROGRAM_FIELD_CELLS: format_cells(screen, screen->cells, true, out, size); break;
+    case PROGRAM_FIELD_CELLS: {
+        const uint8_t cells = program_screen_cell_count(screen);
+        if (cells) format_cells(screen, cells, true, out, size);
+        else (void)format_text(out, size, "Auto");
+        break;
+    }
     case PROGRAM_FIELD_MODE:
-        (void)format_text(out, size, "%s", mode_name(screen->mode)); break;
+        (void)format_text(out, size, "%s",
+            screen->mode == PROGRAM_MODE_BALANCE ? "Bal. Charge" :
+            screen->mode == PROGRAM_MODE_BALANCE_ONLY ? "Bal. Only" : mode_name(screen->mode));
+        break;
     case PROGRAM_FIELD_TARGET: {
         Range range;
         if (target_range(screen, &range)) format_target(screen, screen->target_mv, out, size);
@@ -1438,12 +1466,12 @@ static void draw_status_header(const ProgramScreen *screen, const UiCanvas *canv
                                const char *right)
 {
     const bool dc_enabled = screen->program_status == PROGRAM_STATUS_DC_ON;
+    const bool discharging = screen->program_status == PROGRAM_STATUS_DISCHARGING ||
+                             screen->program_status == PROGRAM_STATUS_BALANCING;
     unsigned ink = screen->program_status == PROGRAM_STATUS_CHARGING || dc_enabled ? CHARGE_ACCENT :
-                   screen->program_status == PROGRAM_STATUS_DISCHARGING ?
-                   DISCHARGE_ACCENT : WHITE;
+                   discharging ? DISCHARGE_ACCENT : WHITE;
     unsigned fill = screen->program_status == PROGRAM_STATUS_CHARGING || dc_enabled ? CHARGE_GREEN :
-                    screen->program_status == PROGRAM_STATUS_DISCHARGING ?
-                    DISCHARGE_ORANGE : MENU_INFO_BAND;
+                    discharging ? DISCHARGE_ORANGE : MENU_INFO_BAND;
     box(canvas, 0u, 0u, 160u, MENU_STATUS_BAR_HEIGHT, fill);
     const RunCurrentLimit limit = screen->run_current.limit;
     const bool trickle = screen->program_status == PROGRAM_STATUS_CHARGING &&
@@ -1452,7 +1480,7 @@ static void draw_status_header(const ProgramScreen *screen, const UiCanvas *canv
         limit == RUN_LIMIT_HOLDING;
     const char *phase = trickle ? "TRICKLE" : holding ? "HOLDING"
         : screen->program_status == PROGRAM_STATUS_CHARGING ? "CHARGING"
-        : screen->program_status == PROGRAM_STATUS_DISCHARGING ? "DISCHARGING"
+        : discharging ? "DISCHARGING"
         : screen->program_status == PROGRAM_STATUS_STARTING ? "STARTING"
         : screen->program_status == PROGRAM_STATUS_REST ? "REST"
         : screen->program_status == PROGRAM_STATUS_STOPPING ? "STOPPING"
@@ -1474,9 +1502,12 @@ static void draw_status_header(const ProgramScreen *screen, const UiCanvas *canv
         if (screen->last_run_reason == RUN_REASON_CAPACITY_LIMIT) phase = "CAPACITY LIMIT";
         if (screen->last_run_reason == RUN_REASON_TIME_LIMIT) phase = "TIME LIMIT";
     }
-    unsigned right_width = text_length(right) * 8u;
-    row_text(canvas, 5u, 0u, 146u - right_width, MENU_STATUS_BAR_HEIGHT,
-             phase, UI_FONT_LIST, ink, false);
+    const unsigned right_width = text_length(right) * ui_font_width(UI_FONT_LIST);
+    const unsigned left_width = 146u - right_width;
+    const UiFont phase_font = text_length(phase) * ui_font_width(UI_FONT_LIST) > left_width ?
+                              UI_FONT_CARD : UI_FONT_LIST;
+    row_text(canvas, 5u, 0u, left_width, MENU_STATUS_BAR_HEIGHT,
+             phase, phase_font, ink, false);
     if (right_width)
         row_text(canvas, 155u - right_width, 0u, right_width, MENU_STATUS_BAR_HEIGHT,
                  right, UI_FONT_LIST, WHITE, true);
@@ -1522,13 +1553,27 @@ static void draw_input(const ProgramScreen *screen, const UiCanvas *canvas)
     text(canvas, 4u, 75u, 50u, value, UI_FONT_LIST_SELECTED, WHITE, false);
 }
 
+enum {
+    BATTERY_ICON_X = 59u, BATTERY_ICON_Y = 37u,
+    BATTERY_ICON_WIDTH = 34u, BATTERY_ICON_HEIGHT = 54u
+};
+
+static void draw_battery_frame(const UiCanvas *canvas)
+{
+    enum { X = BATTERY_ICON_X, Y = BATTERY_ICON_Y,
+           WIDTH = BATTERY_ICON_WIDTH, HEIGHT = BATTERY_ICON_HEIGHT };
+    box(canvas, X + (WIDTH - 10u) / 2u, Y - 3u, 10u, 3u, DIVIDER);
+    box(canvas, X, Y, WIDTH, HEIGHT, DIVIDER);
+    box(canvas, X + 1u, Y + 1u, WIDTH - 2u, HEIGHT - 2u, BG);
+}
+
 static void draw_battery_level(const ProgramScreen *screen, const UiCanvas *canvas,
                                bool flowing, bool draining)
 {
-    enum { X = 59u, Y = 37u, WIDTH = 34u, HEIGHT = 54u, FILL_HEIGHT = 50u };
-    box(canvas, X + 12u, Y - 3u, 10u, 3u, DIVIDER);
-    box(canvas, X, Y, WIDTH, HEIGHT, DIVIDER);
-    box(canvas, X + 1u, Y + 1u, WIDTH - 2u, HEIGHT - 2u, BG);
+    enum { X = BATTERY_ICON_X, Y = BATTERY_ICON_Y,
+           WIDTH = BATTERY_ICON_WIDTH, HEIGHT = BATTERY_ICON_HEIGHT,
+           FILL_HEIGHT = HEIGHT - 4u };
+    draw_battery_frame(canvas);
     unsigned percent;
     char level[9];
     if (!battery_percent_estimate(screen, &percent)) {
@@ -1552,6 +1597,35 @@ static void draw_battery_level(const ProgramScreen *screen, const UiCanvas *canv
     (void)format_text(level, sizeof(level), "%u%%", percent);
     center_in_box(canvas, X, Y, WIDTH, HEIGHT, level, UI_FONT_LIST, WHITE);
 }
+
+static void draw_balance_cells(const ProgramScreen *screen, const UiCanvas *canvas,
+                               unsigned cells)
+{
+    enum { X = BATTERY_ICON_X, Y = BATTERY_ICON_Y,
+           WIDTH = BATTERY_ICON_WIDTH, HEIGHT = BATTERY_ICON_HEIGHT, GAP = 1u };
+    const unsigned cols = cells <= 3u ? 1u : 2u;
+    const unsigned rows = (cells + cols - 1u) / cols;
+    const unsigned tile_width = (WIDTH - 2u - (cols - 1u) * GAP) / cols;
+    const unsigned tile_height = (HEIGHT - 2u - (rows - 1u) * GAP) / rows;
+    const UiFont label_font = cols == 1u ? UI_FONT_LIST : UI_FONT_CARD;
+    draw_battery_frame(canvas);
+    for (unsigned cell = 0u; cell < cells; ++cell) {
+        const unsigned bit = 1u << cell;
+        const bool valid = (screen->battery.cell_valid_mask & bit) != 0u;
+        const bool bleeding = valid && screen->running && (screen->bleed_mask & bit) != 0u;
+        const unsigned column = cell % cols;
+        const bool single_last = cols == 2u && column == 0u && cell + 1u == cells;
+        const unsigned x = single_last ? X + (WIDTH - tile_width) / 2u :
+            X + 1u + column * (tile_width + GAP);
+        const unsigned y = Y + 1u + (cell / cols) * (tile_height + GAP);
+        const char label[] = {'C', (char)('1' + cell), '\0'};
+        box(canvas, x, y, tile_width, tile_height, bleeding ? DISCHARGE_ORANGE : valid ? CARD : BG);
+        center_in_box(canvas, x, y, tile_width, tile_height, label, label_font,
+                      bleeding ? DISCHARGE_ACCENT : valid ? WHITE : DIM);
+    }
+}
+
+static bool cell_voltage_delta(const BatterySample *battery, uint16_t *delta_mv);
 
 static void draw_flow(const UiCanvas *canvas, bool draining, uint16_t ink)
 {
@@ -1582,51 +1656,79 @@ static void draw_dc_output(const ProgramScreen *screen, const UiCanvas *canvas)
 static void draw_battery_output(const ProgramScreen *screen, const UiCanvas *canvas)
 {
     static const char *const modes_short[] = {
-        [PROGRAM_MODE_BALANCE] = "BAL", [PROGRAM_MODE_CHARGE] = "CHG",
+        [PROGRAM_MODE_BALANCE] = "BAC", [PROGRAM_MODE_CHARGE] = "CHG",
         [PROGRAM_MODE_STORAGE] = "STO", [PROGRAM_MODE_DISCHARGE] = "DSG",
         [PROGRAM_MODE_REPEAK] = "RPK", [PROGRAM_MODE_CYCLE_CD] = "C>D",
         [PROGRAM_MODE_CYCLE_DC] = "D>C", [PROGRAM_MODE_PB_NORMAL] = "NOR",
-        [PROGRAM_MODE_PB_AGM] = "AGM", [PROGRAM_MODE_PB_COLD] = "CLD"
+        [PROGRAM_MODE_PB_AGM] = "AGM", [PROGRAM_MODE_PB_COLD] = "CLD",
+        [PROGRAM_MODE_BALANCE_ONLY] = "BAO"
     };
     const bool active = program_busy(screen);
     const bool draining = screen->last_transfer_discharge;
     const OutputCurrentDirection direction = draining ? OUTPUT_CURRENT_DISCHARGE :
                                                        OUTPUT_CURRENT_CHARGE;
-    const bool flowing = screen->running && screen->output_current.current_valid &&
+    const bool balance_only = screen->mode == PROGRAM_MODE_BALANCE_ONLY;
+    const unsigned cells = program_screen_cell_count(screen);
+    const bool show_cells = cells >= 2u && cells <= 6u &&
+        (balance_only || (screen->mode == PROGRAM_MODE_BALANCE && screen->battery.cell_valid_mask));
+    const bool flowing = !balance_only &&
+                         screen->running && screen->output_current.current_valid &&
                          screen->output_current.current_ma &&
                          screen->output_current.direction == direction;
     const uint16_t flow_ink = draining ? DISCHARGE_ACCENT : CHARGE_ACCENT;
     char value[20];
-    (void)format_text(value, sizeof(value), "%s %uS", chemistry_names[screen->chemistry],
-                      screen->cells);
+    if (cells)
+        (void)format_text(value, sizeof(value), "%s %uS", chemistry_names[screen->chemistry], cells);
+    else
+        (void)format_text(value, sizeof(value), "%s", chemistry_names[screen->chemistry]);
     row_text(canvas, 59u, MENU_STATUS_BAR_HEIGHT, 72u, ACTIVITY_SUMMARY_HEIGHT,
              value, UI_FONT_LIST, WHITE, false);
     row_text(canvas, 131u, MENU_STATUS_BAR_HEIGHT, 24u, ACTIVITY_SUMMARY_HEIGHT,
              modes_short[screen->mode], UI_FONT_LIST, MUTED, true);
-    draw_battery_level(screen, canvas, flowing, draining);
+    if (show_cells) draw_balance_cells(screen, canvas, cells);
+    else draw_battery_level(screen, canvas, flowing, draining);
 
     unsigned mv;
     const bool valid = activity_voltage(screen, &mv);
     format_centivolts(mv, valid, value, sizeof(value));
-    text(canvas, 95u, 36u, 62u, value, UI_FONT_LIST_SELECTED, valid ? WHITE : DIM, true);
+    const unsigned value_x = BATTERY_ICON_X + BATTERY_ICON_WIDTH;
+    const unsigned value_width = 157u - value_x;
+    text(canvas, value_x + 2u, 36u, value_width - 2u, value, UI_FONT_LIST_SELECTED,
+         valid ? WHITE : DIM, true);
+    if (balance_only) {
+        const bool balancing = screen->program_status == PROGRAM_STATUS_BALANCING;
+        const unsigned ca = (screen->average_bleed_ma + 5u) / 10u;
+        if (balancing)
+            (void)format_text(value, sizeof(value), "~%u.%02uA", ca / 100u, ca % 100u);
+        text(canvas, value_x, 55u, value_width, balancing ? value : "--.--A",
+             UI_FONT_LIST_SELECTED, balancing && ca ? DISCHARGE_ACCENT : DIM, true);
+        uint16_t delta = 0u;
+        const bool have_delta = cell_voltage_delta(&screen->battery, &delta);
+        if (have_delta) (void)format_text(value, sizeof(value), "dV %umV", (unsigned)delta);
+        row_text(canvas, value_x, 74u, value_width, 14u, have_delta ? value : "dV --mV",
+                 delta < 1000u ? UI_FONT_LIST : UI_FONT_CARD, have_delta ? WHITE : DIM, true);
+        return;
+    }
     if (screen->moved_mah_valid && !active) {
-        text(canvas, 93u, 57u, 64u, draining ? "Last out" : "Last in", UI_FONT_LIST, MUTED, true);
+        text(canvas, value_x, 57u, value_width, draining ? "Last out" : "Last in",
+             UI_FONT_LIST, MUTED, true);
     } else {
         format_output_current(&screen->output_current, value, sizeof(value));
         text(canvas, 105u, 55u, 52u, value, UI_FONT_LIST_SELECTED,
              flowing ? flow_ink : DIM, true);
     }
     if (screen->moved_mah_valid) {
-        const char *unit = screen->moved_mah < 100000u ? "mAh" : "Ah";
-        if (screen->moved_mah < 100000u)
+        const unsigned ah_threshold = show_cells ? 10000u : 100000u;
+        const char *unit = screen->moved_mah < ah_threshold ? "mAh" : "Ah";
+        if (screen->moved_mah < ah_threshold)
             (void)format_text(value, sizeof(value), "%u%s", (unsigned)screen->moved_mah, unit);
         else (void)format_text(value, sizeof(value), "%u.%u%s",
                     (unsigned)screen->moved_mah / 1000u,
                     (unsigned)screen->moved_mah / 100u % 10u, unit);
     } else (void)format_text(value, sizeof(value), "--mAh");
-    text(canvas, 93u, 75u, 64u, value, UI_FONT_LIST_SELECTED,
+    text(canvas, value_x, 75u, value_width, value, UI_FONT_LIST_SELECTED,
          screen->moved_mah_valid ? flow_ink : DIM, true);
-    if (flowing) draw_flow(canvas, draining, flow_ink);
+    if (flowing && !show_cells) draw_flow(canvas, draining, flow_ink);
 
 }
 

@@ -45,7 +45,7 @@ static unsigned fault_on_conversion;
 static bool calibration_good, safe_board, idle_board, dwt_running;
 static bool fault_after_mux;
 static bool active_board;
-static bool verify_interleaved_scan;
+static bool verify_interleaved_scan, verify_balance_only;
 static uint8_t active_fail_selector;
 static bool current_outlier;
 static bool voltage_outlier;
@@ -88,7 +88,7 @@ static void reset(void)
     calibration_good = safe_board = dwt_running = true;
     idle_board = false;
     active_board = false;
-    verify_interleaved_scan = false;
+    verify_interleaved_scan = verify_balance_only = false;
     active_fail_selector = 0xFFu;
     fault_after_mux = false;
     current_outlier = false;
@@ -134,6 +134,7 @@ uint32_t control_adc_test_read32(uint32_t address)
                 1u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
             };
             unsigned rank = (conversions - 1u) / 36u;
+            if (verify_balance_only && rank >= 12u) ++rank;
             unsigned channel = sequence & 31u;
             assert(rank < 20u && channel == channels[rank]);
             unsigned shift = 3u * (channel < 10u ? channel : channel - 10u);
@@ -794,6 +795,78 @@ int main(void)
         assert(conversions == 720u && mux == 0u && disarms == 0u);
         assert(frame.completed_at_ms - frame.started_at_ms <= 12u);
     }
+
+    /* The tap-only sampler never converts the open OUT or current inputs.
+     * Test each supported cell count as well as missing and unexpected taps. */
+    for (uint8_t cells = 2u; cells <= 6u; ++cells) {
+        reset();
+        assert(control_adc_init());
+        verify_interleaved_scan = verify_balance_only = true;
+        cycles_per_conversion = 1200u;
+        connected_cell_count = cells;
+        charge_c2_raw = 462u;
+        pack_raw = 0u;
+        assert(control_adc_scan_balance_taps(0u, CONTROL_ADC_TAPS_BALANCE_ONLY,
+                   &frame, false, 0, 0, 0) == CONTROL_ADC_OK);
+        assert(frame.cells == cells);
+        assert(frame.cell_valid_mask == (uint8_t)((1u << cells) - 1u));
+        assert(frame.pack_mv == control_adc_cell_stats(&frame).sum_mv);
+        assert(frame.input_mv && !frame.diagnostic_current_valid);
+        assert(conversions == 468u && mux == 0u && disarms == 0u);
+    }
+    reset();
+    assert(control_adc_init());
+    verify_interleaved_scan = verify_balance_only = true;
+    cycles_per_conversion = 1200u;
+    charge_c2_raw = 125u;
+    assert(control_adc_scan_balance_taps(0u, CONTROL_ADC_TAPS_BALANCE_ONLY,
+               &frame, false, 0, 0, 0) == CONTROL_ADC_VALUE_FAULT);
+    assert(frame.value_detail == CONTROL_ADC_VALUE_CELL2 && disarms > 0u);
+
+    reset();
+    assert(control_adc_init());
+    verify_interleaved_scan = verify_balance_only = true;
+    cycles_per_conversion = 1200u;
+    assert(control_adc_scan_balance_taps(0u, CONTROL_ADC_TAPS_BALANCE_ONLY,
+               &frame, false, 0, 0, 0) == CONTROL_ADC_VALUE_FAULT);
+    assert(frame.value_detail == CONTROL_ADC_VALUE_TAP_MASK && disarms > 0u);
+
+    reset();
+    assert(control_adc_init());
+    verify_interleaved_scan = verify_balance_only = true;
+    cycles_per_conversion = 1200u;
+    connected_cell_count = 3u;
+    assert(control_adc_scan_balance_taps(0u, CONTROL_ADC_TAPS_BALANCE_ONLY,
+               &frame, false, 0, 0, 0) == CONTROL_ADC_VALUE_FAULT);
+    assert(frame.value_detail == CONTROL_ADC_VALUE_TAP_MASK && disarms > 0u);
+
+    for (uint8_t detected = 3u; detected <= 5u; detected += 2u) {
+        reset();
+        assert(control_adc_init());
+        verify_interleaved_scan = verify_balance_only = true;
+        cycles_per_conversion = 1200u;
+        connected_cell_count = detected;
+        charge_c2_raw = 462u;
+        pack_raw = 0u;
+        assert(control_adc_scan_balance_taps(4u, CONTROL_ADC_TAPS_BALANCE_ONLY,
+                   &frame, false, 0, 0, 0) == CONTROL_ADC_VALUE_FAULT);
+        assert(frame.value_detail == (detected == 3u ? CONTROL_ADC_VALUE_CELL4 :
+                                                       CONTROL_ADC_VALUE_CELL5));
+        assert(mux == 0u && disarms > 0u);
+    }
+
+    reset();
+    assert(control_adc_init());
+    verify_interleaved_scan = verify_balance_only = true;
+    cycles_per_conversion = 1200u;
+    connected_cell_count = 2u;
+    cell1_raw = 188u;
+    charge_c2_raw = 250u;
+    pack_raw = 0u;
+    assert(control_adc_scan_balance_taps(0u, CONTROL_ADC_TAPS_BALANCE_ONLY_NAION,
+               &frame, false, 0, 0, 0) == CONTROL_ADC_OK);
+    assert(frame.cells == 2u && frame.cell_valid_mask == 3u && frame.cell_mv[0] == 1504u &&
+           frame.cell_mv[1] == 2000u && frame.pack_mv == 3504u);
 
     for (unsigned test = 0u; test < 5u; ++test) {
         reset();

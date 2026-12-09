@@ -2,6 +2,7 @@
 #include "settings_flash.h"
 #include "settings_journal.h"
 #include "lithium_logic.h"
+#include "../ui/charger_ui.h"
 #include "../ui/naion_profile.h"
 
 #include <stddef.h>
@@ -55,14 +56,14 @@ static bool profile_valid(unsigned chem, unsigned field, int32_t value)
                (chem < 4u || chem == 7u) ? (value >= 1 && value <= 6) :
                            (value >= 1 && value <= 15);
     if (field == SETTINGS_PROFILE_MODE) {
-        static const uint8_t modes[SETTINGS_STORE_PROFILE_COUNT][5] = {
-            {0,1,2,3,255},{0,1,2,3,255},{0,1,2,3,255},
-            {0,1,2,3,255},{1,4,5,6,3},{1,4,5,6,3},
-            {7,8,9,3,255},{0,1,2,3,255}
-        };
-        for (unsigned i = 0u; i < 5u; ++i)
-            if (value == modes[chem][i]) return true;
-        return false;
+        if (lithium_voltage_limits((LithiumChemistry)chem))
+            return (value >= PROGRAM_MODE_BALANCE && value <= PROGRAM_MODE_DISCHARGE) ||
+                   value == PROGRAM_MODE_BALANCE_ONLY;
+        if (chem == BATTERY_CHEM_PB)
+            return value == PROGRAM_MODE_DISCHARGE ||
+                   (value >= PROGRAM_MODE_PB_NORMAL && value <= PROGRAM_MODE_PB_COLD);
+        return value == PROGRAM_MODE_CHARGE || value == PROGRAM_MODE_DISCHARGE ||
+               (value >= PROGRAM_MODE_REPEAK && value <= PROGRAM_MODE_CYCLE_DC);
     }
     if (field == SETTINGS_PROFILE_CHARGE_CURRENT_MA)
         return value >= lithium_min_charge_current_ma((LithiumChemistry)chem) &&

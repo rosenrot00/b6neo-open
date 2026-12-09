@@ -25,6 +25,7 @@ USB_DIAGNOSTICS = "usb_diag_protocol.c usb_diag_service.c usb_hid_device.c batte
 # Each entry lists the linked sources and the host-only hardware stub macros.
 TESTS = {
     "balancer_test.c": ("balancer.c lithium_logic.c", ""),
+    "balance_only_test.c": (f"balance_only.c balancer.c safe_io.c error_messages.c {LIMITS}", "SAFE_IO_TEST"),
     "battery_measure_test.c": ("battery_measure.c calibration_block.c", "BATTERY_MEASURE_TEST"),
     "calibration_block_test.c": ("calibration_block.c", ""),
     "charge_control_test.c": (f"charge_control.c {LIMITS}", ""),

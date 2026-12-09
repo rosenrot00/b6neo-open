@@ -7,7 +7,7 @@
 #include "battery_log.h"
 #include "control_adc.h"
 
-/* USB HID frames use 0F LEN CMD ... SUM. Commands 0x70–0x7A extend the
+/* USB HID frames use 0F LEN CMD ... SUM. Commands 0x70–0x7B extend the
  * ChargerMaster envelope with device diagnostics and session data. */
 #define USB_DIAG_FRAME_MAX 64u
 #define USB_DIAG_COMMAND_IDENTITY 0x57u
@@ -22,6 +22,7 @@
 #define USB_DIAG_COMMAND_ADC_BENCHMARK 0x78u
 #define USB_DIAG_COMMAND_RESISTANCE 0x79u
 #define USB_DIAG_COMMAND_PROGRAM_OPTIONS 0x7Au
+#define USB_DIAG_COMMAND_BALANCE_TRACE 0x7Bu
 #define USB_DIAG_COMMAND_WIZARD 0x60u
 #define USB_DIAG_COMMAND_START 0x05u
 #define USB_DIAG_COMMAND_STOP 0xFEu
@@ -54,7 +55,7 @@ typedef struct {
     const ControlAdcBenchmark *adc_samples;
 } UsbBenchSnapshot;
 
-enum { USB_DISCHARGE_TRACE_CAPACITY = 384u };
+enum { USB_DISCHARGE_TRACE_CAPACITY = 384u, USB_BALANCE_TRACE_CAPACITY = 256u };
 
 typedef struct {
     uint32_t time_ms;
@@ -63,6 +64,11 @@ typedef struct {
     uint16_t control;
     uint8_t phase, adc_ms;
 } UsbDischargeTraceSample;
+
+typedef struct {
+    uint16_t cell_mv[6], average_ma;
+    uint8_t pulse_mask, selected_mask, pulse_ms, cycle_ms, adc_ms;
+} UsbBalanceTraceSample;
 
 typedef struct {
     uint16_t input_mv;
@@ -85,7 +91,8 @@ typedef struct {
     bool dc_selected, dc_start_ready;
     UsbBenchSnapshot bench;
     const UsbDischargeTraceSample *discharge_trace;
-    uint32_t discharge_trace_total;
+    const UsbBalanceTraceSample *balance_trace;
+    uint32_t discharge_trace_total, balance_trace_total;
     bool trace_charge;
     const BatteryLog *battery_log;
     uint16_t resistance_sequence, cell_ir_mohm[6];
