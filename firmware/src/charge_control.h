@@ -101,8 +101,11 @@ bool charge_control_target_valid(LithiumChemistry chemistry, bool storage,
                                   uint16_t target_cell_mv, uint16_t target_current_ma);
 uint32_t charge_control_power_current_ma(const ChargeControlPolicy *policy,
                                           uint16_t pack_mv);
+void charge_control_update_power_budget(ChargeControlPolicy *policy, uint32_t power_mw,
+                                        uint16_t pack_mv);
 uint16_t charge_control_holding_limit_ma(const ChargeControlPolicy *policy);
 bool charge_control_retarget(ChargeControlPolicy *policy, uint16_t current_ma);
+uint16_t charge_control_cell_limit_mv(LithiumChemistry chemistry, uint16_t target_mv);
 uint16_t charge_control_pack_floor_mv(LithiumChemistry chemistry, uint8_t cells,
                                        bool cell_feedback);
 uint16_t charge_control_pack_limit_for_cells(

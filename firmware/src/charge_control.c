@@ -10,7 +10,9 @@ enum {
     CURRENT_STEP_MA = 100u,
     MAX_TAP_DELTA_MV = 1000u,
     MAX_CELL_SPREAD_MV = 600u,
+    CELL_OVERVOLTAGE_MARGIN_MV = 20u,
     CV_MARGIN_MV = 5u,
+    LOW_CURRENT_FINISH_TOLERANCE_MV = 5u,
     CV_ENTER_CHECKS = 12u,
     CV_FINISH_CHECKS = 51u,
     CV_LOW_CURRENT_FINISH_MS = 60000u,
@@ -30,6 +32,15 @@ bool charge_control_target_valid(LithiumChemistry chemistry, bool storage,
                                 target_cell_mv);
 }
 
+uint16_t charge_control_cell_limit_mv(LithiumChemistry chemistry, uint16_t target_mv)
+{
+    const LithiumVoltageLimits *limits = lithium_voltage_limits(chemistry);
+    if (!limits) return 0u;
+    const uint16_t ceiling_mv = target_mv < limits->charge_max_mv ?
+        target_mv : limits->charge_max_mv;
+    return (uint16_t)(ceiling_mv + CELL_OVERVOLTAGE_MARGIN_MV);
+}
+
 uint16_t charge_control_pack_floor_mv(LithiumChemistry chemistry,
     uint8_t cells, bool cell_feedback)
 {
@@ -46,6 +57,18 @@ uint16_t charge_control_pack_floor_mv(LithiumChemistry chemistry,
 uint32_t charge_control_power_current_ma(const ChargeControlPolicy *policy,
                                           uint16_t pack_mv)
 { return pack_mv ? policy->available_power_mw * 1000u / pack_mv : 0u; }
+
+void charge_control_update_power_budget(ChargeControlPolicy *policy, uint32_t power_mw,
+                                        uint16_t pack_mv)
+{
+    if (power_mw == policy->available_power_mw) return;
+    policy->available_power_mw = power_mw;
+    const uint32_t limit_ma = charge_control_power_current_ma(policy, pack_mv);
+    if (policy->requested_ma > limit_ma) {
+        policy->requested_ma = (uint16_t)limit_ma;
+        policy->rise_checks = 0u;
+    }
+}
 
 uint16_t charge_control_holding_limit_ma(const ChargeControlPolicy *policy)
 {
@@ -144,9 +167,8 @@ static ChargeControlFault voltage_fault(
         return CHARGE_CONTROL_TAP;
     if (feedback->pack_mv > charge_control_pack_limit_for_cells(
             chemistry, target_mv, feedback->cell_valid, (uint8_t)cells) ||
-        (feedback->cell_valid && feedback->cell_mv > (uint32_t)target_mv +
-                                             (cells > 1u ? 120u : 20u)) ||
-        (cells > 1u && feedback->cell_valid && low_mv > target_mv + 70u))
+        (feedback->cell_valid &&
+         feedback->cell_mv > charge_control_cell_limit_mv(chemistry, target_mv)))
         return CHARGE_CONTROL_OVERVOLTAGE;
     return CHARGE_CONTROL_NO_FAULT;
 }
@@ -351,6 +373,7 @@ ChargeControlDecision charge_control_policy_step(
     const unsigned cells = feedback->cells > 1u ? feedback->cells : 1u;
     const bool multicell = cells > 1u;
     const bool low_current = policy->target_current_ma == LITHIUM_LOW_CHARGE_MA;
+    const bool low_current_pack_only = low_current && !policy->cell_feedback;
     const bool balanced_pack = multicell && policy->cell_feedback;
     /* For pack-only 2–6S, add 10 mV per cell to the OUT crossover. With
      * taps, add 5 mV per cell. */
@@ -362,7 +385,11 @@ ChargeControlDecision charge_control_policy_step(
         (multicell ? feedback->other_cell_mv : feedback->cell_mv) : feedback->pack_mv;
     const uint32_t finish_target_mv = multicell && !policy->cell_feedback ?
         pack_cv_mv : policy->target_cell_mv;
-    const bool all_at_target = finish_mv > finish_target_mv;
+    /* OUT can settle right at the CV crossover at 100 mA. Allow a small
+     * measurement window once the controller has entered CV. */
+    const bool all_at_target = low_current_pack_only ?
+        (uint32_t)finish_mv + LOW_CURRENT_FINISH_TOLERANCE_MV >= pack_cv_mv :
+        finish_mv > finish_target_mv;
     const bool high_above_finish = balanced_pack && feedback->cell_mv >= policy->target_cell_mv + 10u;
     if (policy->balance_only) {
         /* Keep zero compares while only the bleed shunts are needed. Resume
@@ -384,7 +411,8 @@ ChargeControlDecision charge_control_policy_step(
         return CHARGE_CONTROL_CONTINUE;
     }
     const bool cell_over_target = policy->cell_feedback && feedback->cell_mv > cell_cv_mv;
-    const bool pack_over_target = feedback->pack_mv > pack_cv_mv;
+    const bool pack_over_target = feedback->pack_mv > pack_cv_mv ||
+        (low_current_pack_only && feedback->pack_mv == pack_cv_mv);
     if (!policy->cv) {
         /* Count separate consecutive OUT and highest-tap readings before
          * entering constant voltage. */

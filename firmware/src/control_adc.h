@@ -23,7 +23,8 @@ typedef enum {
      * current may be present, but the frame is never valid for control.
      * The caller must retry immediately or hard-disarm; never regulate from
      * this frame. Ordinary control_adc_sample still disarms on disagreement. */
-    CONTROL_ADC_SUM_RETRY
+    CONTROL_ADC_SUM_RETRY,
+    CONTROL_ADC_CELL_OVERVOLTAGE
 } ControlAdcStatus;
 
 typedef enum {
@@ -167,6 +168,11 @@ ControlAdcStatus control_adc_scan_single_cell(
  * In the balance-only modes, cells == 0 detects 2–6 contiguous taps. */
 ControlAdcStatus control_adc_scan_balance_taps(
     uint8_t cells, ControlAdcTapMode taps, ControlAdcFrame *frame,
+    bool first_active, ControlAdcMuxCheck check,
+    ControlAdcCurrentStep current_step, void *context);
+/* Check each calibrated tap before the current callbacks and voltage filters. */
+ControlAdcStatus control_adc_scan_charge_taps(
+    uint8_t cells, ControlAdcTapMode taps, uint16_t cell_limit_mv, ControlAdcFrame *frame,
     bool first_active, ControlAdcMuxCheck check,
     ControlAdcCurrentStep current_step, void *context);
 ControlAdcStatus control_adc_scan_charge(

@@ -49,6 +49,7 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
 {
     ProgramRunResult result = PROGRAM_RUN_REJECTED;
     PowerStage stage = {0};
+    SourceStatusPdRefresh pd_refresh = {0};
     NickelLeadProgram program;
     ControlAdcFrame frame = {0};
     InputVoltageGuard input = {0};
@@ -161,6 +162,10 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
             break;
         }
         now = monotonic_ms();
+        if (pd_selected && !source_status_refresh_pd(pd_port, &pd_refresh, &pd, now)) {
+            report->reason = RUN_REASON_PD_CONTRACT;
+            break;
+        }
         const uint32_t elapsed_ms = now - last_sample;
         if (elapsed_ms < 10u) {
             if (program_run_poll_ui(ui, keys, now, 10u - elapsed_ms)) continue;
@@ -195,6 +200,10 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
         report->input_supply.source = pd_selected ? INPUT_SOURCE_USB_PD :
                                                     INPUT_SOURCE_DC;
         report->input_supply.limit_valid = pd_selected;
+        if (pd_selected) {
+            report->input_supply.limit_current_ma = pd.limits.max_current_ma;
+            report->input_supply.limit_power_w = (uint16_t)(pd.limits.available_power_mw / 1000u);
+        }
         InputLimits dc_limits = {0};
         uint32_t power_mw = pd_selected ? pd.limits.available_power_mw : 0u;
         if (!pd_selected) {
@@ -292,6 +301,7 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
                 break;
             }
             if (was_active && pd_selected && !trickle) {
+                source_status_cancel_pd(pd_port, &pd_refresh);
                 pd_selected = false;
                 if (control_adc_sample_pack_only(config->cells, &frame) !=
                         CONTROL_ADC_OK ||
@@ -317,7 +327,8 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
                 break;
             }
             if (wanted == POWER_STAGE_CHARGE && use_pd && !pd_selected) {
-                if (!board_idle_select_usb_pd()) {
+                if (source_status_poll_pd(pd_port, &pd) != SOURCE_STATUS_OK ||
+                    !board_idle_select_usb_pd()) {
                     report->reason = RUN_REASON_PD_CONTRACT;
                     break;
                 }
@@ -418,13 +429,16 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
                                                       OUTPUT_CURRENT_DISCHARGE) ?
                     frame.current_ma : 0u;
                 const bool discharging = wanted == POWER_STAGE_DISCHARGE;
+                uint16_t drive_ma = state.current_setpoint_ma;
+                if (!discharging && pd_selected && drive_ma > measurement.available_charge_ma)
+                    drive_ma = measurement.available_charge_ma;
                 const uint16_t max_control = discharging ?
                     discharge_control_control_limit(stage.qualified_current_ma) :
                     stage.profile.max_control;
                 if (discharging && program.live_discharge && control >
                     discharge_control_control_limit(program.config.discharge_current_ma)) {
                     --control;
-                } else if (measured + 10u < state.current_setpoint_ma) {
+                } else if (measured + 10u < drive_ma) {
                     if (wanted == POWER_STAGE_CHARGE &&
                         mode == DC_PWM_FORWARD &&
                         control == charge_profile.max_control &&
@@ -435,7 +449,7 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
                             boost_checks = 0u;
                         }
                     } else if (control < max_control) ++control;
-                } else if (measured > (uint32_t)state.current_setpoint_ma + 20u &&
+                } else if (measured > (uint32_t)drive_ma + 20u &&
                            control > 30u) --control;
                 if (!power_stage_apply(&stage, mode, control, &feedback, now)) {
                     report->reason = RUN_REASON_STAGE_UPDATE;
@@ -500,10 +514,12 @@ ProgramRunResult nickel_run(bool hardware_time, bool *watchdog_started,
     }
 finish:
     if (!power_stage_stop(&stage) || !board_safe_check()) {
+        source_status_cancel_pd(pd_port, &pd_refresh);
         report->fault_code = CHARGER_FAULT_POWER_STAGE;
         report->reason = RUN_REASON_OFF_FAULT;
         return PROGRAM_RUN_FAULT;
     }
+    source_status_cancel_pd(pd_port, &pd_refresh);
     if (*watchdog_started) fwdgt_feed();
     if (result == PROGRAM_RUN_DONE || result == PROGRAM_RUN_STOPPED)
         report->reason = RUN_REASON_NONE;

@@ -934,6 +934,16 @@ int main(void)
            CONTROL_ADC_OK);
     assert(frame.unfiltered_current_peak_ma == 80u);
 
+    /* A high fresh tap aborts before the low-pass filter or any PWM update. */
+    conversions = selected_count = 0u;
+    charge_c2_raw = 538u;
+    ranks = (CurrentRankCapture){.accept = true};
+    assert(control_adc_scan_charge_taps(4u, CONTROL_ADC_TAPS_REQUIRED, 4220u, &frame,
+                false, active_mux_check, capture_current_rank, &ranks) ==
+           CONTROL_ADC_CELL_OVERVOLTAGE);
+    assert(frame.value_detail == CONTROL_ADC_VALUE_CELL2 && frame.value_cell_mv == 4304u);
+    assert(ranks.calls == 0u && disarms > 0u && mux == 0u);
+
     reset();
     assert(control_adc_init());
     cycles_per_conversion = 500u;

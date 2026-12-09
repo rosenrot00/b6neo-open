@@ -5,13 +5,24 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
-static uint16_t page[SETTINGS_FLASH_PAGE_BYTES / 2u];
+enum { PAGE_HALFWORDS = SETTINGS_FLASH_PAGE_BYTES / 2u,
+       PAGE_SLOTS = SETTINGS_FLASH_PAGE_BYTES / SETTINGS_JOURNAL_RECORD_BYTES };
+static uint16_t flash[2u * PAGE_HALFWORDS];
+static uint16_t *const page = flash + PAGE_HALFWORDS;
 static uint8_t migration_profiles[2048], migration_settings[2048];
 static unsigned writes, fail_at_write, erases;
+static bool interrupted_erase;
 
-const uint8_t *settings_store_test_page(void)
-{ return (const uint8_t *)page; }
+static uint16_t *words_at(uint32_t address)
+{ return flash + (address - SETTINGS_FLASH_SECOND_PAGE_BASE) / 2u; }
+
+const uint8_t *settings_store_test_page(uint32_t base)
+{
+    assert(base == SETTINGS_FLASH_PAGE_BASE || base == SETTINGS_FLASH_SECOND_PAGE_BASE);
+    return (const uint8_t *)words_at(base);
+}
 
 uint8_t settings_store_test_migration_byte(uint32_t address)
 {
@@ -23,9 +34,9 @@ uint8_t settings_store_test_migration_byte(uint32_t address)
 
 bool settings_flash_read_halfword(uint32_t address, uint16_t *value)
 {
-    if (!value || address < SETTINGS_FLASH_PAGE_BASE ||
+    if (!value || address < SETTINGS_FLASH_SECOND_PAGE_BASE ||
         address >= SETTINGS_FLASH_PAGE_END || (address & 1u)) return false;
-    *value = page[(address - SETTINGS_FLASH_PAGE_BASE) / 2u];
+    *value = *words_at(address);
     return true;
 }
 
@@ -36,22 +47,30 @@ bool settings_flash_program_halfword(uint32_t address, uint16_t value)
         current != UINT16_MAX || value == UINT16_MAX) return false;
     ++writes;
     if (writes == fail_at_write) return false;
-    page[(address - SETTINGS_FLASH_PAGE_BASE) / 2u] = value;
+    *words_at(address) = value;
     return true;
 }
 
-bool settings_flash_erase_page(void)
+bool settings_flash_page_is_blank(uint32_t base)
 {
-    ++erases;
-    for (unsigned i = 0u; i < SETTINGS_FLASH_PAGE_BYTES / 2u; ++i)
-        page[i] = UINT16_MAX;
+    assert(base == SETTINGS_FLASH_PAGE_BASE || base == SETTINGS_FLASH_SECOND_PAGE_BASE);
+    for (size_t i = 0u; i < PAGE_HALFWORDS; ++i)
+        if (words_at(base)[i] != UINT16_MAX) return false;
     return true;
+}
+
+bool settings_flash_erase_page(uint32_t base)
+{
+    assert(base == SETTINGS_FLASH_PAGE_BASE || base == SETTINGS_FLASH_SECOND_PAGE_BASE);
+    ++erases;
+    memset(words_at(base), 0xFF, interrupted_erase ? SETTINGS_JOURNAL_RECORD_BYTES :
+                                                   SETTINGS_FLASH_PAGE_BYTES);
+    return !interrupted_erase;
 }
 
 static void reset(void)
 {
-    for (unsigned i = 0u; i < SETTINGS_FLASH_PAGE_BYTES / 2u; ++i)
-        page[i] = UINT16_MAX;
+    memset(flash, 0xFF, sizeof(flash));
     for (unsigned i = 0u; i < 2048u; ++i) {
         migration_profiles[i] = UINT8_MAX;
         migration_settings[i] = UINT8_MAX;
@@ -61,6 +80,7 @@ static void reset(void)
     writes = 0u;
     erases = 0u;
     fail_at_write = 0u;
+    interrupted_erase = false;
 }
 
 static void seed_migration_u16(uint32_t address, uint16_t value)
@@ -165,7 +185,7 @@ static void test_factory_reset(void)
     settings_store_load_all(&s);
     assert(s.global.language == 4u && s.profile[0].cells == 6u);
     fail_at_write = 0u;
-    assert(settings_store_reset() && erases == 0u);
+    assert(settings_store_reset());
     settings_store_load_all(&s);
     assert(s.global.language == 0u && s.profile[0].cells == 4u);
     assert(!s.global.holding_voltage && s.display.backlight == 1u);
@@ -197,9 +217,73 @@ static void test_factory_reset(void)
     assert(!settings_store_reset() && erases == 0u && writes == 0u);
 }
 
+static void test_rollover_and_migration(void)
+{
+    reset();
+    const unsigned current_key = settings_store_profile_key(0u, SETTINGS_PROFILE_CHARGE_CURRENT_MA);
+    for (size_t slot = 0u; slot < PAGE_SLOTS; ++slot) {
+        uint16_t words[SETTINGS_JOURNAL_WORDS];
+        if (slot == PAGE_SLOTS - 1u)
+            settings_journal_encode_value((uint16_t)current_key, 1200, words);
+        else
+            settings_journal_encode_value(SETTINGS_KEY_LANGUAGE, (int32_t)(slot % 6u), words);
+        memcpy(page + slot * SETTINGS_JOURNAL_WORDS, words, sizeof(words));
+    }
+    uint16_t legacy[2u * PAGE_HALFWORDS];
+    memcpy(legacy, flash, sizeof(legacy));
+    SettingsStoreSnapshot s;
+    assert(settings_store_save_value(SETTINGS_KEY_MELODY_LEVEL, 1));
+    const unsigned successful_writes = writes;
+    settings_store_load_all(&s);
+    assert(s.global.language == 0u && s.global.melody_level == 1u);
+    assert(s.profile[0].charge_current_ma == 1200u);
+    assert(memcmp(page, legacy + PAGE_HALFWORDS, SETTINGS_FLASH_PAGE_BYTES) == 0);
+
+    /* Each possible interrupted write leaves the full legacy page authoritative. */
+    for (unsigned interrupted = 1u; interrupted <= successful_writes; ++interrupted) {
+        memcpy(flash, legacy, sizeof(flash));
+        writes = erases = 0u;
+        fail_at_write = interrupted;
+        assert(!settings_store_save_value(SETTINGS_KEY_MELODY_LEVEL, 1));
+        settings_store_load_all(&s);
+        assert(s.global.melody_level == 2u && s.profile[0].charge_current_ma == 1200u);
+        fail_at_write = 0u;
+        assert(settings_store_save_value(SETTINGS_KEY_MELODY_LEVEL, 1));
+        settings_store_load_all(&s);
+        assert(s.global.melody_level == 1u && s.profile[0].charge_current_ma == 1200u);
+    }
+
+    /* Fill the new page, then interrupt the erase of the former active page. */
+    SettingsJournalWrite next;
+    unsigned dim = s.display.backlight;
+    while (settings_journal_plan_value_one((const uint8_t *)flash, SETTINGS_FLASH_PAGE_BYTES,
+                SETTINGS_KEY_BACKLIGHT, dim == 0u ? 1 : 0, &next) == SETTINGS_JOURNAL_READY) {
+        dim = dim == 0u ? 1u : 0u;
+        assert(settings_store_save_value(SETTINGS_KEY_BACKLIGHT, (int32_t)dim));
+    }
+    interrupted_erase = true;
+    assert(!settings_store_save_value(SETTINGS_KEY_BACKLIGHT, 2));
+    settings_store_load_all(&s);
+    assert(s.display.backlight == dim && s.global.melody_level == 1u);
+    interrupted_erase = false;
+    assert(settings_store_save_value(SETTINGS_KEY_BACKLIGHT, 2));
+    for (unsigned i = 0u; i < 3u * PAGE_SLOTS; ++i)
+        assert(settings_store_save_value(current_key, i % 2u ? 800 : 900));
+    settings_store_load_all(&s);
+    assert(s.display.backlight == 2u && s.global.melody_level == 1u);
+    assert(s.profile[0].charge_current_ma == 800u);
+
+    reset();
+    flash[0] = 0x1234u;
+    assert(!settings_store_save_value(SETTINGS_KEY_BACKLIGHT, 0));
+    assert(!settings_store_reset() && erases == 0u && writes == 0u);
+    assert(flash[0] == 0x1234u);
+}
+
 int main(void)
 {
     test_factory_reset();
+    test_rollover_and_migration();
     reset();
     DisplaySettings settings;
     settings_store_load(&settings);

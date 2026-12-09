@@ -161,6 +161,20 @@ bool settings_journal_record_one(const uint8_t *page, size_t page_bytes,
     return true;
 }
 
+void settings_journal_encode_value(uint16_t key, int32_t value,
+                                   uint16_t words[SETTINGS_JOURNAL_WORDS])
+{
+    const uint32_t bits = (uint32_t)value;
+    words[0] = RECORD_MAGIC;
+    words[1] = RECORD_VERSION_FIELDS;
+    words[2] = key;
+    words[3] = (uint16_t)bits;
+    words[4] = (uint16_t)(bits >> 16);
+    words[5] = record_crc(words);
+    words[6] = (uint16_t)(words[5] ^ UINT16_MAX);
+    words[7] = COMMIT_WORD;
+}
+
 SettingsJournalPlanStatus settings_journal_plan_value_one(
     const uint8_t *page, size_t page_bytes, uint16_t key, int32_t value,
     SettingsJournalWrite *plan)
@@ -183,18 +197,10 @@ SettingsJournalPlanStatus settings_journal_plan_value_one(
     }
     size_t next = used ? last_used + 1u : 0u;
     if (next >= slot_count) return SETTINGS_JOURNAL_FULL;
-    uint32_t bits = (uint32_t)value;
     plan->page_index = 0u;
     plan->slot_index = next;
     plan->erase_target_page = false;
-    plan->words[0] = RECORD_MAGIC;
-    plan->words[1] = RECORD_VERSION_FIELDS;
-    plan->words[2] = key;
-    plan->words[3] = (uint16_t)bits;
-    plan->words[4] = (uint16_t)(bits >> 16);
-    plan->words[5] = record_crc(plan->words);
-    plan->words[6] = (uint16_t)(plan->words[5] ^ UINT16_MAX);
-    plan->words[7] = COMMIT_WORD;
+    settings_journal_encode_value(key, value, plan->words);
     return SETTINGS_JOURNAL_READY;
 }
 

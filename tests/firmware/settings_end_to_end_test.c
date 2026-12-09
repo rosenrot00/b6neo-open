@@ -8,13 +8,16 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Simulate the previous settings layout and the append-only journal. */
+/* Simulate the previous settings layout and the two journal pages. */
 static uint8_t migration_page[2048];
-static uint16_t journal[SETTINGS_FLASH_PAGE_BYTES / 2u];
+static uint16_t journal[SETTINGS_FLASH_PAGE_BYTES];
 static unsigned writes;
 
-const uint8_t *settings_store_test_page(void)
-{ return (const uint8_t *)journal; }
+const uint8_t *settings_store_test_page(uint32_t base)
+{
+    assert(base == SETTINGS_FLASH_PAGE_BASE || base == SETTINGS_FLASH_SECOND_PAGE_BASE);
+    return (const uint8_t *)(journal + (base - SETTINGS_FLASH_SECOND_PAGE_BASE) / 2u);
+}
 
 uint8_t settings_store_test_migration_byte(uint32_t address)
 {
@@ -24,9 +27,9 @@ uint8_t settings_store_test_migration_byte(uint32_t address)
 
 bool settings_flash_read_halfword(uint32_t address, uint16_t *value)
 {
-    if (!value || address < SETTINGS_FLASH_PAGE_BASE ||
+    if (!value || address < SETTINGS_FLASH_SECOND_PAGE_BASE ||
         address >= SETTINGS_FLASH_PAGE_END || (address & 1u)) return false;
-    *value = journal[(address - SETTINGS_FLASH_PAGE_BASE) / 2u];
+    *value = journal[(address - SETTINGS_FLASH_SECOND_PAGE_BASE) / 2u];
     return true;
 }
 
@@ -35,14 +38,23 @@ bool settings_flash_program_halfword(uint32_t address, uint16_t value)
     uint16_t before;
     if (!settings_flash_read_halfword(address, &before) ||
         before != UINT16_MAX || value == UINT16_MAX) return false;
-    journal[(address - SETTINGS_FLASH_PAGE_BASE) / 2u] = value;
+    journal[(address - SETTINGS_FLASH_SECOND_PAGE_BASE) / 2u] = value;
     ++writes;
     return true;
 }
 
-bool settings_flash_erase_page(void)
+bool settings_flash_page_is_blank(uint32_t base)
 {
-    /* These flows only commit ordinary preferences. */
+    const uint8_t *page = settings_store_test_page(base);
+    for (size_t i = 0; i < SETTINGS_FLASH_PAGE_BYTES; ++i)
+        if (page[i] != UINT8_MAX) return false;
+    return true;
+}
+
+bool settings_flash_erase_page(uint32_t base)
+{
+    (void)base;
+    /* The complete flow fits in one page. */
     assert(false);
     return false;
 }
@@ -76,7 +88,7 @@ static void seed_migration_settings(void)
 static void seed_v1_display_record(void)
 {
     SettingsJournalWrite v1;
-    assert(settings_journal_plan_one((const uint8_t *)journal,
+    assert(settings_journal_plan_one(settings_store_test_page(SETTINGS_FLASH_PAGE_BASE),
                                      SETTINGS_FLASH_PAGE_BYTES, 0u, 3u,
                                      &v1) == SETTINGS_JOURNAL_READY);
     assert(v1.slot_index == 0u);

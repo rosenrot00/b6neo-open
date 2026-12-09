@@ -5,10 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Records use eight halfwords. The writer programs words 0..6 first and the
- * zero commit word last, verifying each operation. The current firmware uses
- * a single dedicated page and never erases it. Legacy two-page helpers below
- * remain available for host tests and future migration. */
+/* Write the first seven halfwords before the zero commit word. An invalid
+ * CRC or missing commit word makes the record invisible to readers. */
 enum { SETTINGS_JOURNAL_WORDS = 8,
        SETTINGS_JOURNAL_RECORD_BYTES = 2 * SETTINGS_JOURNAL_WORDS };
 
@@ -47,6 +45,8 @@ typedef struct {
  * order defines update order across V1/V2. Torn records are ignored. */
 bool settings_journal_record_one(const uint8_t *page, size_t page_bytes,
                                  size_t slot, SettingsJournalRecord *record);
+void settings_journal_encode_value(uint16_t key, int32_t value,
+                                   uint16_t words[SETTINGS_JOURNAL_WORDS]);
 SettingsJournalPlanStatus settings_journal_plan_value_one(
     const uint8_t *page, size_t page_bytes, uint16_t key, int32_t value,
     SettingsJournalWrite *plan);

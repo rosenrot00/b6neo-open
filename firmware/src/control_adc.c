@@ -176,7 +176,7 @@ static ControlAdcStatus stop(ControlAdcFrame *frame, ControlAdcStatus status)
     frame->current_direction = current_direction;
     for (unsigned i = 0u; i < 3u; ++i)
         frame->current_raw_triplet[i] = current_raw_triplet[i];
-    if (status == CONTROL_ADC_VALUE_FAULT) {
+    if (status == CONTROL_ADC_VALUE_FAULT || status == CONTROL_ADC_CELL_OVERVOLTAGE) {
         frame->value_detail = detail;
         frame->value_raw = raw;
         frame->value_pack_mv = pack_mv;
@@ -853,8 +853,8 @@ static bool sample_current_rank(ControlAdcFrame *frame, uint16_t raw,
     return true;
 }
 
-ControlAdcStatus control_adc_scan_balance_taps(
-    uint8_t cells, ControlAdcTapMode taps, ControlAdcFrame *frame,
+static ControlAdcStatus scan_balance_taps(
+    uint8_t cells, ControlAdcTapMode taps, uint16_t cell_limit_mv, ControlAdcFrame *frame,
     bool first_active, ControlAdcMuxCheck check,
     ControlAdcCurrentStep current_step, void *context)
 {
@@ -925,6 +925,13 @@ ControlAdcStatus control_adc_scan_balance_taps(
                                    (cell < cells && taps_required && !cell_mv)))) {
                 status = value_fault(frame,
                     (ControlAdcValueDetail)(CONTROL_ADC_VALUE_CELL1 + cell), raw);
+                break;
+            }
+            if (cell_limit_mv && cell_mv > cell_limit_mv) {
+                frame->value_detail = (ControlAdcValueDetail)(CONTROL_ADC_VALUE_CELL1 + cell);
+                frame->value_raw = raw;
+                frame->value_cell_mv = cell_mv;
+                status = CONTROL_ADC_CELL_OVERVOLTAGE;
                 break;
             }
             if (cell_mv != 0u) {
@@ -1057,6 +1064,24 @@ ControlAdcStatus control_adc_scan_balance_taps(
     frame->status = CONTROL_ADC_OK;
     frame->scan_raw_valid = check != 0;
     return CONTROL_ADC_OK;
+}
+
+ControlAdcStatus control_adc_scan_balance_taps(
+    uint8_t cells, ControlAdcTapMode taps, ControlAdcFrame *frame,
+    bool first_active, ControlAdcMuxCheck check,
+    ControlAdcCurrentStep current_step, void *context)
+{
+    return scan_balance_taps(cells, taps, 0u, frame, first_active, check,
+                             current_step, context);
+}
+
+ControlAdcStatus control_adc_scan_charge_taps(
+    uint8_t cells, ControlAdcTapMode taps, uint16_t cell_limit_mv, ControlAdcFrame *frame,
+    bool first_active, ControlAdcMuxCheck check,
+    ControlAdcCurrentStep current_step, void *context)
+{
+    return scan_balance_taps(cells, taps, cell_limit_mv, frame, first_active, check,
+                             current_step, context);
 }
 
 ControlAdcStatus control_adc_scan_single_cell(

@@ -42,6 +42,11 @@ enum {
     POLL_LIMIT = 200000u
 };
 
+enum {
+    READ_IDLE, READ_WAIT_IDLE, READ_START, READ_ADDRESS, READ_REGISTER,
+    READ_RESTART, READ_RECEIVE, READ_STOP, READ_NACK_STOP
+};
+
 #define DEMCR UINT32_C(0xE000EDFC)
 #define DWT_CTRL UINT32_C(0xE0001000)
 #define DWT_CYCCNT UINT32_C(0xE0001004)
@@ -128,12 +133,16 @@ static bool wait_event(PdStatusBus *bus, uint32_t began, uint32_t wanted)
     return false;
 }
 
+static bool bus_idle(void)
+{
+    return !(read32(I2C_STAT1) & BUS_BUSY) && !(read32(I2C_CTL0) & I2C_STOP);
+}
+
 static bool wait_idle(const PdStatusBus *bus, uint32_t began)
 {
     for (unsigned poll = 0u; poll < POLL_LIMIT; ++poll) {
         if (deadline_reached(bus, began)) break;
-        if (!(read32(I2C_STAT1) & BUS_BUSY) && !(read32(I2C_CTL0) & I2C_STOP))
-            return true;
+        if (bus_idle()) return true;
     }
     return false;
 }
@@ -159,12 +168,11 @@ static bool begin_transfer(PdStatusBus *bus, uint32_t began)
     return true;
 }
 
-static bool start_address(PdStatusBus *bus, uint32_t began,
-                          uint8_t address_7bit, bool receiving)
+static bool start_write_address(PdStatusBus *bus, uint32_t began, uint8_t address_7bit)
 {
-    write32(I2C_CTL0, I2C_ENABLE | I2C_START | (receiving ? I2C_ACK : 0u));
+    write32(I2C_CTL0, I2C_ENABLE | I2C_START);
     if (!wait_event(bus, began, START_SENT)) return false;
-    write32(I2C_DATA, ((uint32_t)address_7bit << 1u) | (receiving ? 1u : 0u));
+    write32(I2C_DATA, (uint32_t)address_7bit << 1u);
     if (!wait_event(bus, began, ADDRESS_SENT)) return false;
     (void)read32(I2C_STAT1); /* Completes the status-read sequence for ADDSEND. */
     return true;
@@ -177,28 +185,10 @@ static bool send_byte(PdStatusBus *bus, uint32_t began, uint8_t byte)
     return true;
 }
 
-static bool receive_status(PdStatusBus *bus, uint32_t began, uint8_t *buffer)
+static void request_stop(void)
 {
-    /* Wait for both flags before every data read. With BTC set, the master
-     * stretches SCL and an interrupt between STAT0 and DATA cannot introduce
-     * a late BTC transition. See the GD32F30x I2C receive erratum. */
-    const uint32_t two_bytes = BYTE_COMPLETE | RECEIVE_READY;
-    for (unsigned i = 0u; i < INPUT_PD_STATUS_BYTES - 3u; ++i) {
-        if (!wait_event(bus, began, two_bytes)) return false;
-        buffer[i] = (uint8_t)read32(I2C_DATA);
-    }
-
-    /* The receiver holds the final three-byte sequence at two stretch points
-     * so ACK and STOP are programmed before releasing the clock. */
-    if (!wait_event(bus, began, two_bytes)) return false;
-    write32(I2C_CTL0, I2C_ENABLE);
-    buffer[INPUT_PD_STATUS_BYTES - 3u] = (uint8_t)read32(I2C_DATA);
-    if (!wait_event(bus, began, two_bytes)) return false;
-    write32(I2C_CTL0, I2C_ENABLE | I2C_STOP);
-    buffer[INPUT_PD_STATUS_BYTES - 2u] = (uint8_t)read32(I2C_DATA);
-    if (!wait_event(bus, began, RECEIVE_READY)) return false;
-    buffer[INPUT_PD_STATUS_BYTES - 1u] = (uint8_t)read32(I2C_DATA);
-    return true;
+    if ((read32(I2C_STAT1) & BUS_MASTER) && !(read32(I2C_CTL0) & I2C_STOP))
+        write32(I2C_CTL0, I2C_ENABLE | I2C_STOP);
 }
 
 static bool end_transfer(PdStatusBus *bus, uint32_t began, bool complete)
@@ -213,8 +203,7 @@ static bool end_transfer(PdStatusBus *bus, uint32_t began, bool complete)
 
     /* Request STOP only if this controller still owns the bus. A timed-out
      * or faulted transfer is never automatically replayed. */
-    if ((read32(I2C_STAT1) & BUS_MASTER) && !(read32(I2C_CTL0) & I2C_STOP))
-        write32(I2C_CTL0, I2C_ENABLE | I2C_STOP);
+    request_stop();
     if (bus->error == PD_STATUS_PORT_NACK) {
         write32(I2C_STAT0, 0u); /* Error flags clear on a write of zero. */
         if (wait_idle(bus, began)) return false;
@@ -228,25 +217,133 @@ static void clear_status(uint8_t *buffer)
     for (size_t i = 0u; i < INPUT_PD_STATUS_BYTES; ++i) buffer[i] = 0u;
 }
 
+void pd_status_port_cancel_read(void *context)
+{
+    PdStatusBus *bus = context;
+    if (!bus || bus->read_phase == READ_IDLE) return;
+    request_stop();
+    reset_controller(bus);
+    bus->read_phase = READ_IDLE;
+}
+
+static void receive_byte(PdStatusBus *bus, uint32_t status)
+{
+    const unsigned index = bus->read_count;
+    const bool last = index == INPUT_PD_STATUS_BYTES - 1u;
+    /* BTC holds SCL before reading each of the first 32 bytes. Change ACK
+     * and STOP at the two stretch points of the three-byte tail. */
+    const uint32_t wanted = last ? RECEIVE_READY : BYTE_COMPLETE | RECEIVE_READY;
+    if ((status & wanted) != wanted) return;
+    if (index == INPUT_PD_STATUS_BYTES - 3u) write32(I2C_CTL0, I2C_ENABLE);
+    if (index == INPUT_PD_STATUS_BYTES - 2u) write32(I2C_CTL0, I2C_ENABLE | I2C_STOP);
+    bus->status_bytes[index] = (uint8_t)read32(I2C_DATA);
+    ++bus->read_count;
+    if (last) bus->read_phase = READ_STOP;
+}
+
+SourceStatusPdRead pd_status_port_read_step(void *context, uint8_t buffer[INPUT_PD_STATUS_BYTES])
+{
+    PdStatusBus *bus = context;
+    if (!bus || !buffer || !bus->apb1_mhz) return SOURCE_PD_READ_FAILED;
+    if (bus->read_phase == READ_IDLE) {
+        if ((read32(GPIOB_ISTAT) & I2C_GPIOB_MASK) != I2C_GPIOB_MASK) {
+            bus->error = PD_STATUS_PORT_BUS_STUCK;
+            return SOURCE_PD_READ_FAILED;
+        }
+        bus->error = PD_STATUS_PORT_OK;
+        bus->read_started = read32(DWT_CYCCNT);
+        bus->read_count = 0u;
+        bus->read_receiving = false;
+        bus->read_phase = READ_WAIT_IDLE;
+    }
+    if (deadline_reached(bus, bus->read_started)) {
+        if (bus->read_phase == READ_WAIT_IDLE) bus->error = PD_STATUS_PORT_BUS_STUCK;
+        else if (bus->read_phase != READ_NACK_STOP) bus->error = PD_STATUS_PORT_TIMEOUT;
+        pd_status_port_cancel_read(bus);
+        return SOURCE_PD_READ_FAILED;
+    }
+    if (bus->read_phase == READ_WAIT_IDLE) {
+        if (bus_idle()) {
+            write32(I2C_CTL0, I2C_ENABLE | I2C_START);
+            bus->read_phase = READ_START;
+        }
+        return SOURCE_PD_READ_PENDING;
+    }
+    if (bus->read_phase == READ_NACK_STOP) {
+        if (!bus_idle()) return SOURCE_PD_READ_PENDING;
+        bus->read_phase = READ_IDLE;
+        return SOURCE_PD_READ_FAILED;
+    }
+    const uint32_t status = read32(I2C_STAT0);
+    if (!transfer_status_ok(bus, status)) {
+        if (bus->error == PD_STATUS_PORT_NACK) {
+            request_stop();
+            write32(I2C_STAT0, 0u);
+            bus->read_phase = READ_NACK_STOP;
+            return SOURCE_PD_READ_PENDING;
+        }
+        pd_status_port_cancel_read(bus);
+        return SOURCE_PD_READ_FAILED;
+    }
+    switch (bus->read_phase) {
+    case READ_START:
+        if (status & START_SENT) {
+            write32(I2C_DATA, (INPUT_PD_I2C_ADDRESS_7BIT << 1u) | bus->read_receiving);
+            bus->read_phase = READ_ADDRESS;
+        }
+        break;
+    case READ_ADDRESS:
+        if (status & ADDRESS_SENT) {
+            (void)read32(I2C_STAT1);
+            bus->read_phase = bus->read_receiving ? READ_RECEIVE : READ_REGISTER;
+        }
+        break;
+    case READ_REGISTER:
+        if (status & SEND_READY) {
+            write32(I2C_DATA, INPUT_PD_STATUS_REGISTER);
+            bus->read_phase = READ_RESTART;
+        }
+        break;
+    case READ_RESTART:
+        if (status & BYTE_COMPLETE) {
+            write32(I2C_CTL0, I2C_ENABLE | I2C_START | I2C_ACK);
+            bus->read_receiving = true;
+            bus->read_phase = READ_START;
+        }
+        break;
+    case READ_RECEIVE:
+        receive_byte(bus, status);
+        break;
+    case READ_STOP:
+        if (bus_idle()) {
+            for (size_t i = 0; i < INPUT_PD_STATUS_BYTES; ++i) buffer[i] = bus->status_bytes[i];
+            bus->read_phase = READ_IDLE;
+            return SOURCE_PD_READ_READY;
+        }
+        break;
+    default:
+        break;
+    }
+    return SOURCE_PD_READ_PENDING;
+}
+
 bool pd_status_port_read_register(void *context, uint8_t address_7bit,
                                   uint8_t reg, uint8_t *buffer, size_t length)
 {
     PdStatusBus *bus = context;
     if (buffer && length == INPUT_PD_STATUS_BYTES) clear_status(buffer);
-    if (!bus) return false;
+    if (!bus || bus->read_phase != READ_IDLE) return false;
     bus->error = PD_STATUS_PORT_BAD_ARGUMENT;
     if (!buffer || address_7bit != INPUT_PD_I2C_ADDRESS_7BIT ||
         reg != INPUT_PD_STATUS_REGISTER || length != INPUT_PD_STATUS_BYTES ||
         !bus->apb1_mhz) return false;
 
-    const uint32_t began = read32(DWT_CYCCNT);
-    if (!begin_transfer(bus, began)) return false;
-    const bool complete = start_address(bus, began, address_7bit, false) &&
-        send_byte(bus, began, reg) && wait_event(bus, began, BYTE_COMPLETE) &&
-        start_address(bus, began, address_7bit, true) &&
-        receive_status(bus, began, buffer);
-    if (end_transfer(bus, began, complete)) return true;
-    clear_status(buffer);
+    for (unsigned poll = 0u; poll < POLL_LIMIT; ++poll) {
+        const SourceStatusPdRead read = pd_status_port_read_step(bus, buffer);
+        if (read != SOURCE_PD_READ_PENDING) return read == SOURCE_PD_READ_READY;
+    }
+    bus->error = PD_STATUS_PORT_TIMEOUT;
+    pd_status_port_cancel_read(bus);
     return false;
 }
 
@@ -255,7 +352,7 @@ bool pd_status_port_write_sink_register(void *context, uint8_t address_7bit,
                                          size_t length)
 {
     PdStatusBus *bus = context;
-    if (!bus) return false;
+    if (!bus || bus->read_phase != READ_IDLE) return false;
     bus->error = PD_STATUS_PORT_BAD_ARGUMENT;
     if (!buffer || address_7bit != INPUT_PD_I2C_ADDRESS_7BIT || !bus->apb1_mhz ||
         !((reg == 0u && length == 12u) || (reg == 0x20u && length == 1u)))
@@ -263,7 +360,7 @@ bool pd_status_port_write_sink_register(void *context, uint8_t address_7bit,
 
     const uint32_t began = read32(DWT_CYCCNT);
     if (!begin_transfer(bus, began)) return false;
-    bool complete = start_address(bus, began, address_7bit, false) &&
+    bool complete = start_write_address(bus, began, address_7bit) &&
                     send_byte(bus, began, reg);
     for (size_t i = 0u; complete && i < length; ++i)
         complete = send_byte(bus, began, buffer[i]);

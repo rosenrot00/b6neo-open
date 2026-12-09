@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "input_limits.h"
+#include "source_status.h"
 
 /* I2C0 for the PD sink on PB8 (SCL) and PB9 (SDA). Status reads leave
  * the negotiated configuration unchanged. */
@@ -21,8 +21,12 @@ typedef enum {
 
 typedef struct {
     uint32_t timeout_cycles;
+    uint32_t read_started;
     PdStatusPortError error;
     uint8_t apb1_mhz;
+    uint8_t read_phase, read_count;
+    bool read_receiving;
+    uint8_t status_bytes[INPUT_PD_STATUS_BYTES];
 } PdStatusBus;
 
 /* Configure I2C0 at 100 kHz with an already running DWT cycle counter and
@@ -35,6 +39,11 @@ bool pd_status_bus_init_device(PdStatusBus *bus, uint16_t cycles_per_us);
 bool pd_status_port_read_register(void *context, uint8_t address_7bit,
                                    uint8_t reg, uint8_t *buffer,
                                    size_t length);
+
+/* Advance the same read by one bus event. The caller can run the control
+ * loop while the peripheral transfers or waits for a reply. */
+SourceStatusPdRead pd_status_port_read_step(void *context, uint8_t buffer[INPUT_PD_STATUS_BYTES]);
+void pd_status_port_cancel_read(void *context);
 
 /* Initialize the PD sink using the supported register and length pairs. Call
  * after the clock and bus are ready. The MCU's USB peripheral is initialized

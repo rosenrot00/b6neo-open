@@ -28,6 +28,48 @@ static ChargeControlDecision step(ChargeControlPolicy *p,
     return CHARGE_CONTROL_CONTINUE;
 }
 
+static void check_charge_regressions(const InputVoltageGuard *input)
+{
+    ChargeControlPolicy policy;
+    ChargeControlFeedback f = frame(4300u, 200u);
+    f.cells = 4u;
+    f.pack_mv = f.cell_sum_mv = 16450u;
+    f.other_cell_mv = 4050u;
+    charge_control_policy_start(&policy, LITHIUM_LIPO, false, 0u,
+                                 4200u, 1000u, 48000u, true, input);
+    assert(charge_control_cell_limit_mv(LITHIUM_LIPO, 4200u) == 4220u);
+    assert(charge_control_policy_step(&policy, &f, 10u) == CHARGE_CONTROL_FAULT);
+    assert(policy.fault == CHARGE_CONTROL_OVERVOLTAGE);
+
+    charge_control_policy_start(&policy, LITHIUM_LIPO, false, 0u,
+                                 4200u, 3000u, 48000u, true, input);
+    policy.requested_ma = 3000u;
+    charge_control_update_power_budget(&policy, 24000u, 16000u);
+    assert(policy.requested_ma == 1500u && policy.target_current_ma == 3000u);
+    charge_control_update_power_budget(&policy, 48000u, 16000u);
+    assert(policy.requested_ma == 1500u && policy.available_power_mw == 48000u);
+
+    charge_control_policy_start(&policy, LITHIUM_LIPO, false, 0u,
+                                 4200u, 100u, 48000u, false, input);
+    f = frame(16840u, 40u);
+    f.cells = 4u;
+    f.cell_valid = false;
+    for (uint32_t time = 10u; time <= 120u; time += 10u)
+        assert(charge_control_policy_step(&policy, &f, time) == CHARGE_CONTROL_CONTINUE);
+    assert(policy.cv);
+    /* A reading just beyond the allowed CV window cannot finish charging. */
+    f.pack_mv = 16834u;
+    for (uint32_t time = 130u; time <= 800u; time += 10u)
+        assert(charge_control_policy_step(&policy, &f, time) == CHARGE_CONTROL_CONTINUE);
+    assert(policy.cv_confirmations == 0u && !policy.low_current_timing);
+    /* Digitisation within the window must not prevent completion. */
+    for (uint32_t time = 810u; time <= 1300u; time += 10u) {
+        f.pack_mv = time % 20u ? 16835u : 16840u;
+        assert(charge_control_policy_step(&policy, &f, time) == CHARGE_CONTROL_CONTINUE);
+    }
+    assert(charge_control_policy_step(&policy, &f, 1310u) == CHARGE_CONTROL_DONE);
+}
+
 static void check_lithium_targets(const InputVoltageGuard *input)
 {
     const struct {
@@ -223,6 +265,7 @@ int main(void)
     assert(live.requested_ma == 100u && charge_control_power_current_ma(&live, 4000u) == 1250u);
     check_lithium_targets(&input);
     check_connection_faults(&input);
+    check_charge_regressions(&input);
     ChargeControlFeedback f = frame(4000u, 0u);
     assert(charge_control_target_valid(LITHIUM_LIION, false, 4100u, 200u));
     assert(charge_control_target_valid(LITHIUM_LIION, false, 4200u, 1000u));

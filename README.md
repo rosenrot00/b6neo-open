@@ -21,7 +21,7 @@ capacity, individual cell voltages and internal resistance.
   <tbody>
     <tr>
       <td><a href="https://github.com/rosenrot00/b6neo-open/releases/tag/v7.01">v7.01</a></td>
-      <td>Balance Only with automatic cell detection, faster navigation during active programs, and persistent live current settings.</td>
+      <td>Balance Only with automatic cell detection, faster navigation, and saved live current adjustments. Adds tighter cell overvoltage protection, live USB-PD power tracking, automatic settings compaction, and reliable 100 mA charge completion.</td>
     </tr>
     <tr>
       <td><a href="https://github.com/rosenrot00/b6neo-open/releases/tag/v7.00">v7.00</a></td>

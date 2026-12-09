@@ -57,6 +57,8 @@ static void record_frame(ProgramRunReport *report,
 static void record_adc_fault(ProgramRunReport *report,
                              const ControlAdcFrame *frame)
 {
+    if (frame->status == CONTROL_ADC_CELL_OVERVOLTAGE)
+        report->fault_code = CHARGER_FAULT_CELL;
     report->adc_value_detail = (uint8_t)frame->value_detail;
     report->adc_value_raw = frame->value_raw;
     report->adc_value_pack_mv = frame->value_pack_mv;
@@ -72,6 +74,8 @@ static void record_adc_fault(ProgramRunReport *report,
 static ProgramRunReason charge_adc_reason(const ControlAdcFrame *frame,
     unsigned offset, ControlAdcStatus status)
 {
+    if (status == CONTROL_ADC_CELL_OVERVOLTAGE)
+        return (ProgramRunReason)CHARGE_CONTROL_OVERVOLTAGE;
     if (frame->value_detail == CONTROL_ADC_VALUE_TAP_MASK ||
         (frame->value_detail >= CONTROL_ADC_VALUE_CELL1 &&
          frame->value_detail <= CONTROL_ADC_VALUE_CELL6))
@@ -255,6 +259,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
 {
     PowerStage stage = {0};
     ChargeRankLoop rank_loop = {.stage = &stage};
+    SourceStatusPdRefresh pd_refresh = {0};
     ProgramRunResult result = PROGRAM_RUN_REJECTED;
     uint32_t now = monotonic_ms();
     if (!report) return result;
@@ -295,9 +300,10 @@ ProgramRunResult run_charge_program(bool hardware_time,
     }
     ControlAdcFrame frame = {0};
     const bool naion = chemistry == LITHIUM_NAION;
-    ControlAdcStatus adc_status = control_adc_scan_balance_taps(cells,
+    const uint16_t cell_limit_mv = charge_control_cell_limit_mv(chemistry, target_cell_mv);
+    ControlAdcStatus adc_status = control_adc_scan_charge_taps(cells,
         naion ? CONTROL_ADC_TAPS_NAION_REQUIRED : CONTROL_ADC_TAPS_OPTIONAL,
-        &frame, false, 0, 0, 0);
+        cell_limit_mv, &frame, false, 0, 0, 0);
     record_charge_scan(&frame, adc_status, CHARGE_TRACE_PREFLIGHT, 0u);
     if (adc_status != CONTROL_ADC_OK) {
         record_adc_fault(report, &frame);
@@ -351,7 +357,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
         *watchdog_started = true;
     }
     fwdgt_feed();
-    adc_status = control_adc_scan_balance_taps(cells, taps, &frame, false, 0, 0, 0);
+    adc_status = control_adc_scan_charge_taps(cells, taps, cell_limit_mv, &frame, false, 0, 0, 0);
     record_charge_scan(&frame, adc_status, CHARGE_TRACE_PREFLIGHT, 0u);
     if (adc_status != CONTROL_ADC_OK) {
         record_adc_fault(report, &frame);
@@ -408,7 +414,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
             }
         }
     }
-    adc_status = control_adc_scan_balance_taps(cells, taps, &frame, false, 0, 0, 0);
+    adc_status = control_adc_scan_charge_taps(cells, taps, cell_limit_mv, &frame, false, 0, 0, 0);
     record_charge_scan(&frame, adc_status, CHARGE_TRACE_IR_RECOVERY, 0u);
     if (adc_status != CONTROL_ADC_OK) {
         record_adc_fault(report, &frame);
@@ -447,12 +453,6 @@ ProgramRunResult run_charge_program(bool hardware_time,
     }
     report->ir_pack_reference_mv = frame.pack_mv;
     report->input_supply.source = use_pd ? INPUT_SOURCE_USB_PD : INPUT_SOURCE_DC;
-    if (use_pd) {
-        report->input_supply.limit_valid = true;
-        report->input_supply.limit_current_ma = pd_source.limits.max_current_ma;
-        report->input_supply.limit_power_w =
-            (uint16_t)(pd_source.limits.available_power_mw / 1000u);
-    }
     ChargeStageConfig evidence = {
         .pd_contract_verified = use_pd,
         .dc_input_verified = !use_pd,
@@ -494,6 +494,10 @@ ProgramRunResult run_charge_program(bool hardware_time,
             result = PROGRAM_RUN_STOPPED;
             goto finish;
         }
+        if (use_pd && !source_status_refresh_pd(pd_port, &pd_refresh, &pd_source, now)) {
+            report->reason = RUN_REASON_PD_CONTRACT;
+            goto finish;
+        }
         if ((uint32_t)(now - last_dwell_sample) < 10u) continue;
         if ((uint32_t)(now - last_dwell_sample) > 15u) {
             report->reason = RUN_REASON_TICK_LATE;
@@ -503,7 +507,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
             report->reason = RUN_REASON_THERMAL;
             goto finish;
         }
-        adc_status = control_adc_scan_balance_taps(cells, taps,
+        adc_status = control_adc_scan_charge_taps(cells, taps, cell_limit_mv,
             &frame, false, charge_mux_check, 0, &rank_loop);
         record_charge_scan(&frame, adc_status, CHARGE_TRACE_IR_RECOVERY, 0u);
         if (adc_status != CONTROL_ADC_OK) {
@@ -549,7 +553,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
             goto finish;
         }
     }
-    adc_status = control_adc_scan_balance_taps(cells, taps,
+    adc_status = control_adc_scan_charge_taps(cells, taps, cell_limit_mv,
         &frame, false, charge_mux_check, 0, &rank_loop);
     record_charge_scan(&frame, adc_status, CHARGE_TRACE_ZERO_COMPARE, 0u);
     if (adc_status != CONTROL_ADC_OK) {
@@ -636,6 +640,14 @@ ProgramRunResult run_charge_program(bool hardware_time,
             break;
         }
         now = monotonic_ms();
+        if (use_pd) {
+            if (!source_status_refresh_pd(pd_port, &pd_refresh, &pd_source, now)) {
+                report->reason = RUN_REASON_PD_CONTRACT;
+                break;
+            }
+            charge_control_update_power_budget(&policy, pd_source.limits.available_power_mw,
+                                               frame.pack_mv);
+        }
         if (policy.holding_phase == CHARGE_HOLDING_OFF)
             report->elapsed_ms = now - policy.started_ms;
         const uint32_t interval_ms = first_active_scan ? 1u : 10u;
@@ -660,7 +672,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
             break;
         }
         const bool stage_active = stage.mode == POWER_STAGE_CHARGE;
-        adc_status = control_adc_scan_balance_taps(cells, taps,
+        adc_status = control_adc_scan_charge_taps(cells, taps, cell_limit_mv,
             &frame, first_active_scan, stage_active ? charge_mux_check : 0,
             stage_active && !stage.charge_paused && !stage.awaiting_first_correction ?
                 charge_current_step : 0, &rank_loop);
@@ -675,7 +687,7 @@ ProgramRunResult run_charge_program(bool hardware_time,
                     result = PROGRAM_RUN_STOPPED;
                     goto finish;
                 }
-                adc_status = control_adc_scan_balance_taps(cells, taps,
+                adc_status = control_adc_scan_charge_taps(cells, taps, cell_limit_mv,
                     &frame, true, charge_mux_check, charge_current_step,
                     &rank_loop);
                 record_charge_scan(&frame, adc_status, CHARGE_TRACE_FIRST_ACTIVE,
@@ -718,6 +730,10 @@ ProgramRunResult run_charge_program(bool hardware_time,
                 break;
             }
             policy.available_power_mw = dc_limits.available_power_mw;
+        } else {
+            report->input_supply.limit_valid = true;
+            report->input_supply.limit_current_ma = pd_source.limits.max_current_ma;
+            report->input_supply.limit_power_w = (uint16_t)(policy.available_power_mw / 1000u);
         }
         ChargeControlDecision decision = charge_control_policy_step(
             &policy, &feedback, now);
@@ -814,7 +830,9 @@ ProgramRunResult run_charge_program(bool hardware_time,
 
 finish:
     report->bleed_mask = 0u;
-    if (!power_stage_stop(&stage) || !board_safe_check()) {
+    const bool disarmed = power_stage_stop(&stage) && board_safe_check();
+    source_status_cancel_pd(pd_port, &pd_refresh);
+    if (!disarmed) {
         report->reason = RUN_REASON_OFF_FAULT;
         report->fault_code = CHARGER_FAULT_POWER_STAGE;
         return PROGRAM_RUN_FAULT;

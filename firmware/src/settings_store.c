@@ -10,20 +10,27 @@
 
 enum { MIGRATION_PROFILE_BASE = 0x0807F000u,
        MIGRATION_SETTINGS_BASE = 0x0807F200u,
-       RESET_RECORD_KEY = 20u,
-       RESET_RECORD_VALUE = 1,
+       LEGACY_RESET_KEY = 20u,
+       PAGE_GENERATION_KEY = 0xFFFEu,
+       PROFILE_KEY_END = SETTINGS_KEY_PROFILE_BASE +
+           SETTINGS_STORE_PROFILE_COUNT * SETTINGS_STORE_PROFILE_STRIDE,
        RECORD_COUNT = SETTINGS_FLASH_PAGE_BYTES / SETTINGS_JOURNAL_RECORD_BYTES };
 
+_Static_assert(PROFILE_KEY_END - SETTINGS_KEY_LANGUAGE + 1u < RECORD_COUNT,
+               "A settings snapshot must leave room for an append");
+_Static_assert(PROFILE_KEY_END < PAGE_GENERATION_KEY,
+               "The page generation key is reserved");
+
 #ifdef SETTINGS_STORE_TEST
-extern const uint8_t *settings_store_test_page(void);
+extern const uint8_t *settings_store_test_page(uint32_t base);
 extern uint8_t settings_store_test_migration_byte(uint32_t address);
-static const uint8_t *page_bytes(void)
-{ return settings_store_test_page(); }
+static const uint8_t *page_bytes(uint32_t base)
+{ return settings_store_test_page(base); }
 static uint8_t read_migration_byte(uint32_t address)
 { return settings_store_test_migration_byte(address); }
 #else
-static const uint8_t *page_bytes(void)
-{ return (const uint8_t *)(uintptr_t)SETTINGS_FLASH_PAGE_BASE; }
+static const uint8_t *page_bytes(uint32_t base)
+{ return (const uint8_t *)(uintptr_t)base; }
 static uint8_t read_migration_byte(uint32_t address)
 { return *(volatile const uint8_t *)(uintptr_t)address; }
 #endif
@@ -349,23 +356,52 @@ static void import_migration_settings(SettingsStoreSnapshot *s)
 #undef IMPORT
 }
 
-void settings_store_load_all(SettingsStoreSnapshot *s)
+typedef struct {
+    uint32_t base, generation;
+    bool committed;
+} SettingsPage;
+
+static bool read_record(uint32_t base, size_t slot, SettingsJournalRecord *record)
 {
-    if (!s) return;
+    return settings_journal_record_one(page_bytes(base), SETTINGS_FLASH_PAGE_BYTES, slot, record);
+}
+
+static SettingsPage read_page(uint32_t base)
+{
+    SettingsJournalRecord header;
+    const bool committed = read_record(base, 0u, &header) &&
+        !header.v1_display_pair && header.key == PAGE_GENERATION_KEY;
+    return (SettingsPage){base, committed ? (uint32_t)header.value : 0u, committed};
+}
+
+static SettingsPage active_page(void)
+{
+    const SettingsPage primary = read_page(SETTINGS_FLASH_PAGE_BASE);
+    const SettingsPage second = read_page(SETTINGS_FLASH_SECOND_PAGE_BASE);
+    const uint32_t difference = second.generation - primary.generation;
+    return second.committed && (!primary.committed ||
+        (difference != 0u && difference < 0x80000000u)) ? second : primary;
+}
+
+static void load_snapshot(SettingsStoreSnapshot *s, SettingsPage page)
+{
     defaults(s);
-    import_migration_settings(s);
-    const uint8_t *page = page_bytes();
-    for (size_t slot = 0u; slot < RECORD_COUNT; ++slot) {
+    if (!page.committed) import_migration_settings(s);
+    for (size_t slot = page.committed ? 1u : 0u; slot < RECORD_COUNT; ++slot) {
         SettingsJournalRecord record;
-        if (!settings_journal_record_one(page, SETTINGS_FLASH_PAGE_BYTES,
-                                         slot, &record)) continue;
+        if (!read_record(page.base, slot, &record)) continue;
         if (record.v1_display_pair) {
             s->display.backlight = record.backlight;
             s->display.key_sound = record.key_sound;
-        } else if (record.key == RESET_RECORD_KEY && record.value == RESET_RECORD_VALUE) {
+        } else if (!page.committed && record.key == LEGACY_RESET_KEY && record.value == 1) {
             defaults(s);
         } else apply(s, record.key, record.value);
     }
+}
+
+void settings_store_load_all(SettingsStoreSnapshot *s)
+{
+    if (s) load_snapshot(s, active_page());
 }
 
 void settings_store_load(DisplaySettings *display)
@@ -376,70 +412,112 @@ void settings_store_load(DisplaySettings *display)
     *display = settings.display;
 }
 
-static bool plan_committed(const uint8_t *page,
-                           const SettingsJournalWrite *plan,
-                           unsigned key, int32_t value)
+static bool record_committed(uint32_t base, size_t slot, unsigned key, int32_t value)
 {
     SettingsJournalRecord record;
-    return settings_journal_record_one(page, SETTINGS_FLASH_PAGE_BYTES,
-                                       plan->slot_index, &record) &&
-           !record.v1_display_pair && record.key == key &&
-           record.value == value;
+    return read_record(base, slot, &record) && !record.v1_display_pair &&
+           record.key == key && record.value == value;
 }
 
-static bool commit_record(const uint8_t *page, const SettingsJournalWrite *plan,
-                          unsigned key, int32_t value)
+static bool write_words(uint32_t address, const uint16_t *words, size_t count)
 {
-    if (plan->erase_target_page || plan->page_index != 0u ||
-        plan->slot_index >= RECORD_COUNT) return false;
-    for (unsigned i = 0u; i < SETTINGS_JOURNAL_WORDS; ++i) {
-        uint32_t address = SETTINGS_FLASH_PAGE_BASE +
-            (uint32_t)plan->slot_index * SETTINGS_JOURNAL_RECORD_BYTES +
-            2u * i;
+    for (size_t i = 0u; i < count; ++i, address += 2u) {
         uint16_t before;
-        if (!settings_flash_read_halfword(address, &before) ||
-            before != UINT16_MAX)
-            return plan_committed(page, plan, key, value);
-        if (plan->words[i] != UINT16_MAX &&
-            !settings_flash_program_halfword(address, plan->words[i]))
-            return plan_committed(page, plan, key, value);
-        uint16_t after;
-        if (!settings_flash_read_halfword(address, &after) ||
-            after != plan->words[i])
-            return plan_committed(page, plan, key, value);
+        if (!settings_flash_read_halfword(address, &before) || before != UINT16_MAX)
+            return false;
+        if (words[i] != UINT16_MAX && !settings_flash_program_halfword(address, words[i]))
+            return false;
     }
-    return plan_committed(page, plan, key, value);
+    return true;
+}
+
+static bool commit_record(uint32_t base, size_t slot, unsigned key, int32_t value,
+                          const uint16_t words[SETTINGS_JOURNAL_WORDS])
+{
+    if (slot >= RECORD_COUNT) return false;
+    (void)write_words(base + (uint32_t)slot * SETTINGS_JOURNAL_RECORD_BYTES,
+                       words, SETTINGS_JOURNAL_WORDS);
+    return record_committed(base, slot, key, value);
+}
+
+static bool interrupted_initial_snapshot(uint32_t base, const uint16_t *header)
+{
+    /* Before the first committed generation, accept only an erased page or
+     * a prefix of our initial header. Records follow the complete prefix. */
+    const uint8_t *bytes = page_bytes(base);
+    for (size_t i = 0u; i < SETTINGS_JOURNAL_WORDS - 1u; ++i) {
+        const uint16_t word = (uint16_t)(bytes[2u * i] | ((uint16_t)bytes[2u * i + 1u] << 8));
+        if (word == header[i]) continue;
+        if ((word & header[i]) != header[i]) return false;
+        for (size_t tail = 2u * (i + 1u); tail < SETTINGS_FLASH_PAGE_BYTES; ++tail)
+            if (bytes[tail] != UINT8_MAX) return false;
+        return true;
+    }
+    return !record_committed(base, 0u, PAGE_GENERATION_KEY, 1);
+}
+
+static bool replace_snapshot(SettingsPage active, const SettingsStoreSnapshot *snapshot)
+{
+    const uint32_t base = active.base == SETTINGS_FLASH_PAGE_BASE ?
+        SETTINGS_FLASH_SECOND_PAGE_BASE : SETTINGS_FLASH_PAGE_BASE;
+    const uint32_t generation = active.generation + 1u;
+    const int32_t stored_generation = generation <= INT32_MAX ?
+        (int32_t)generation : -1 - (int32_t)~generation;
+    uint16_t header[SETTINGS_JOURNAL_WORDS];
+    settings_journal_encode_value(PAGE_GENERATION_KEY, stored_generation, header);
+
+    const bool blank = settings_flash_page_is_blank(base);
+    if (!active.committed) {
+        SettingsJournalWrite unused;
+        if (settings_journal_plan_value_one(page_bytes(active.base), SETTINGS_FLASH_PAGE_BYTES,
+                    PAGE_GENERATION_KEY, 1, &unused) == SETTINGS_JOURNAL_INVALID ||
+            (!blank && !interrupted_initial_snapshot(base, header))) return false;
+    }
+    /* A committed generation establishes ownership of the two reserved
+     * pages. Erase only the inactive page, including after a torn erase. */
+    if (!blank && !settings_flash_erase_page(base)) return false;
+    const size_t commit = SETTINGS_JOURNAL_WORDS - 1u;
+    if (!write_words(base, header, commit)) return false;
+
+    SettingsStoreSnapshot initial;
+    defaults(&initial);
+    size_t slot = 1u;
+    for (unsigned key = SETTINGS_KEY_LANGUAGE; key < PROFILE_KEY_END; ++key) {
+        /* The combined display record covers both display fields. */
+        const int32_t value = current_value(snapshot, key);
+        if (value == current_value(&initial, key) || !value_valid(key, value)) continue;
+        uint16_t words[SETTINGS_JOURNAL_WORDS];
+        settings_journal_encode_value((uint16_t)key, value, words);
+        if (!commit_record(base, slot++, key, value, words)) return false;
+    }
+    /* The old generation remains readable until every copied value is
+     * verified and this final halfword makes the new generation visible. */
+    (void)write_words(base + 2u * commit, &header[commit], 1u);
+    return record_committed(base, 0u, PAGE_GENERATION_KEY, stored_generation);
 }
 
 bool settings_store_save_value(unsigned key, int32_t value)
 {
     if (key > UINT16_MAX || !value_valid(key, value)) return false;
+    const SettingsPage page = active_page();
     SettingsStoreSnapshot current;
-    settings_store_load_all(&current);
+    load_snapshot(&current, page);
     if (current_value(&current, key) == value) return true;
-    const uint8_t *page = page_bytes();
-    SettingsJournalWrite plan;
-    return settings_journal_plan_value_one(page, SETTINGS_FLASH_PAGE_BYTES,
-        (uint16_t)key, value, &plan) == SETTINGS_JOURNAL_READY &&
-        commit_record(page, &plan, key, value);
+    if (page.committed) {
+        SettingsJournalWrite plan;
+        if (settings_journal_plan_value_one(page_bytes(page.base), SETTINGS_FLASH_PAGE_BYTES,
+                (uint16_t)key, value, &plan) == SETTINGS_JOURNAL_READY)
+            return commit_record(page.base, plan.slot_index, key, value, plan.words);
+    }
+    apply(&current, key, value);
+    return replace_snapshot(page, &current);
 }
 
 bool settings_store_reset(void)
 {
-    const uint8_t *page = page_bytes();
-    SettingsJournalWrite plan;
-    SettingsJournalPlanStatus status = settings_journal_plan_value_one(page,
-        SETTINGS_FLASH_PAGE_BYTES, RESET_RECORD_KEY, RESET_RECORD_VALUE, &plan);
-    if (status == SETTINGS_JOURNAL_FULL ||
-        (status == SETTINGS_JOURNAL_READY && plan.slot_index == RECORD_COUNT - 1u)) {
-        /* The planner has verified the journal format. Reclaim this page
-         * when appending the reset would leave no room for any settings. */
-        if (!settings_flash_erase_page()) return false;
-        status = settings_journal_plan_value_one(page, SETTINGS_FLASH_PAGE_BYTES,
-            RESET_RECORD_KEY, RESET_RECORD_VALUE, &plan);
-    }
-    return status == SETTINGS_JOURNAL_READY &&
-           commit_record(page, &plan, RESET_RECORD_KEY, RESET_RECORD_VALUE);
+    SettingsStoreSnapshot initial;
+    defaults(&initial);
+    return replace_snapshot(active_page(), &initial);
 }
 
 bool settings_store_save(const DisplaySettings *display)

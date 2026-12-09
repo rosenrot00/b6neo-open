@@ -4,6 +4,7 @@
 
 enum {
     PD_READ_MAX_MS = 20u,
+    PD_REFRESH_MS = 300u,
     PD_REPORT_MAX_AGE_MS = 400u,
     DC_VOLTAGE_MAX_AGE_MS = 10u
 };
@@ -24,6 +25,19 @@ static SourceStatusError clear(SourceStatus *status, SourceStatusError error)
     return error;
 }
 
+static SourceStatusError pd_report(SourceStatus *status,
+    const uint8_t bytes[INPUT_PD_STATUS_BYTES], uint32_t sampled_at_ms)
+{
+    InputLimits limits;
+    if (!input_limits_pd_parse(bytes, INPUT_PD_STATUS_BYTES, &limits))
+        return clear(status, SOURCE_STATUS_NO_CONTRACT);
+    *status = (SourceStatus){
+        .kind = SOURCE_STATUS_PD_CONTRACT, .error = SOURCE_STATUS_OK,
+        .limits = limits, .sampled_at_ms = sampled_at_ms, .telemetry_only = true
+    };
+    return SOURCE_STATUS_OK;
+}
+
 SourceStatusError source_status_poll_pd(const SourceStatusPdPort *port,
                                         SourceStatus *status)
 {
@@ -42,14 +56,44 @@ SourceStatusError source_status_poll_pd(const SourceStatusPdPort *port,
     if ((uint32_t)(ended - began) > PD_READ_MAX_MS)
         return clear(status, SOURCE_STATUS_SLOW_READ);
     if (!read_ok) return clear(status, SOURCE_STATUS_IO_ERROR);
-    InputLimits limits;
-    if (!input_limits_pd_parse(bytes, sizeof bytes, &limits))
-        return clear(status, SOURCE_STATUS_NO_CONTRACT);
-    status->kind = SOURCE_STATUS_PD_CONTRACT;
-    status->error = SOURCE_STATUS_OK;
-    status->limits = limits;
-    status->sampled_at_ms = began;
-    return SOURCE_STATUS_OK;
+    return pd_report(status, bytes, began);
+}
+
+void source_status_cancel_pd(const SourceStatusPdPort *port, SourceStatusPdRefresh *refresh)
+{
+    if (refresh->reading) {
+        port->cancel_read(port->context);
+        refresh->reading = false;
+    }
+}
+
+bool source_status_refresh_pd(const SourceStatusPdPort *port, SourceStatusPdRefresh *refresh,
+                              SourceStatus *status, uint32_t now_ms)
+{
+    if (!port || !port->read_step || !port->cancel_read ||
+        status->kind != SOURCE_STATUS_PD_CONTRACT) return false;
+    if (!source_status_is_fresh(status, now_ms) ||
+        (refresh->reading && now_ms - refresh->started_ms > PD_READ_MAX_MS)) {
+        source_status_cancel_pd(port, refresh);
+        clear(status, SOURCE_STATUS_SLOW_READ);
+        return false;
+    }
+    if (!refresh->reading) {
+        if (now_ms - status->sampled_at_ms < PD_REFRESH_MS) return true;
+        refresh->started_ms = now_ms;
+        refresh->reading = true;
+    }
+    uint8_t bytes[INPUT_PD_STATUS_BYTES];
+    const SourceStatusPdRead read = port->read_step(port->context, bytes);
+    if (read == SOURCE_PD_READ_PENDING) return true;
+    refresh->reading = false;
+    if (read != SOURCE_PD_READ_READY) {
+        clear(status, SOURCE_STATUS_IO_ERROR);
+        return false;
+    }
+    const uint16_t previous_mv = status->limits.max_voltage_mv;
+    return pd_report(status, bytes, refresh->started_ms) == SOURCE_STATUS_OK &&
+        status->limits.max_voltage_mv == previous_mv;
 }
 
 SourceStatusError source_status_dc_estimate(

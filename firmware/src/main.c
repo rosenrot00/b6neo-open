@@ -1638,7 +1638,9 @@ void app_main(void)
                         SourceStatusPdPort nickel_pd_port = {
                             .context = &pd_bus,
                             .now_ms = pd_telemetry_now,
-                            .read_register = pd_status_port_read_register
+                            .read_register = pd_status_port_read_register,
+                            .read_step = pd_status_port_read_step,
+                            .cancel_read = pd_status_port_cancel_read
                         };
                         run_result = nickel_run(hardware_time, &fwdgt_started,
                             &fan_thermal, &nickel_config,
@@ -1670,7 +1672,9 @@ void app_main(void)
                         SourceStatusPdPort charge_pd_port = {
                             .context = &pd_bus,
                             .now_ms = pd_telemetry_now,
-                            .read_register = pd_status_port_read_register
+                            .read_register = pd_status_port_read_register,
+                            .read_step = pd_status_port_read_step,
+                            .cancel_read = pd_status_port_cancel_read
                         };
                         run_result = run_charge_program(
                             hardware_time, &fwdgt_started, &fan_thermal,

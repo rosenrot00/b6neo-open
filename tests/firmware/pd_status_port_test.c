@@ -212,6 +212,63 @@ static void assert_zero(const uint8_t *buffer)
     for (size_t i = 0u; i < INPUT_PD_STATUS_BYTES; ++i) assert(buffer[i] == 0u);
 }
 
+static bool finish_refresh(const SourceStatusPdPort *port, SourceStatusPdRefresh *refresh,
+                           SourceStatus *status, uint32_t time)
+{
+    for (unsigned step = 0u; step < 150u; ++step) {
+        const bool ok = source_status_refresh_pd(port, refresh, status, time);
+        if (!ok || !refresh->reading) return ok;
+    }
+    assert(false);
+    return false;
+}
+
+static void test_contract_refresh(void)
+{
+    PdStatusBus bus;
+    SourceStatusPdPort port = {
+        .context = &bus, .now_ms = now_ms, .read_register = pd_status_port_read_register,
+        .read_step = pd_status_port_read_step, .cancel_read = pd_status_port_cancel_read
+    };
+    SourceStatus status;
+    SourceStatusPdRefresh refresh = {0};
+    setup(&bus);
+    set_contract();
+    assert(source_status_poll_pd(&port, &status) == SOURCE_STATUS_OK);
+
+    sim.reads = sim.writes = 0u;
+    sim.response[20] = 20u;
+    assert(source_status_refresh_pd(&port, &refresh, &status, 299u));
+    assert(!refresh.reading && sim.starts == 2u);
+    assert(source_status_refresh_pd(&port, &refresh, &status, 300u));
+    assert(refresh.reading && sim.starts == 3u && status.limits.available_power_mw == 15840u);
+    assert(finish_refresh(&port, &refresh, &status, 301u));
+    assert(status.sampled_at_ms == 300u && status.limits.max_voltage_mv == 12000u);
+    assert(status.limits.max_current_ma == 1000u && status.limits.available_power_mw == 9600u);
+
+    sim.reads = sim.writes = 0u;
+    sim.response[19] = 90u;
+    assert(!finish_refresh(&port, &refresh, &status, 600u));
+    assert(!refresh.reading && sim.phase == IDLE);
+
+    sim.reads = sim.writes = 0u;
+    sim.response[19] = 120u;
+    assert(source_status_poll_pd(&port, &status) == SOURCE_STATUS_OK);
+    sim.reads = sim.writes = 0u;
+    sim.response[16] = 0u;
+    assert(!finish_refresh(&port, &refresh, &status, status.sampled_at_ms + 300u));
+    assert(status.kind == SOURCE_STATUS_NONE && status.error == SOURCE_STATUS_NO_CONTRACT);
+
+    sim.reads = sim.writes = 0u;
+    set_contract();
+    assert(source_status_poll_pd(&port, &status) == SOURCE_STATUS_OK);
+    sim.reads = sim.writes = 0u;
+    const uint32_t due = status.sampled_at_ms + 300u;
+    assert(source_status_refresh_pd(&port, &refresh, &status, due));
+    assert(!source_status_refresh_pd(&port, &refresh, &status, due + 21u));
+    assert(!refresh.reading && sim.phase == IDLE && status.error == SOURCE_STATUS_SLOW_READ);
+}
+
 int main(void)
 {
     PdStatusBus bus;
@@ -350,6 +407,7 @@ int main(void)
     assert(!pd_status_port_write_sink_register(&bus, 0x21u, 0x21u, &control, 1u));
     assert(bus.error == PD_STATUS_PORT_BAD_ARGUMENT && sim.starts == 1u);
 
+    test_contract_refresh();
     puts("PD I2C0 init, repeated START, receive tail, deadlines, errors and writes passed");
     return 0;
 }

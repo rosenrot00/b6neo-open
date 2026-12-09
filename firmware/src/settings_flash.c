@@ -57,10 +57,18 @@ static void write16(uint32_t address, uint16_t value)
 { *(volatile uint16_t *)(uintptr_t)address = value; }
 #endif
 
-static bool in_page(uint32_t address)
+_Static_assert(SETTINGS_FLASH_SECOND_PAGE_BASE + SETTINGS_FLASH_PAGE_BYTES ==
+               SETTINGS_FLASH_PAGE_BASE, "Settings pages must be contiguous");
+
+static bool in_journal(uint32_t address)
 {
-    return (address & 1u) == 0u && address >= SETTINGS_FLASH_PAGE_BASE &&
+    return (address & 1u) == 0u && address >= SETTINGS_FLASH_SECOND_PAGE_BASE &&
            address < SETTINGS_FLASH_PAGE_END;
+}
+
+static bool journal_page_base(uint32_t base)
+{
+    return base == SETTINGS_FLASH_PAGE_BASE || base == SETTINGS_FLASH_SECOND_PAGE_BASE;
 }
 
 static bool wait_ready(void)
@@ -72,15 +80,15 @@ static bool wait_ready(void)
 
 bool settings_flash_read_halfword(uint32_t address, uint16_t *value)
 {
-    if (!value || !in_page(address)) return false;
+    if (!value || !in_journal(address)) return false;
     *value = read16(address);
     return true;
 }
 
-bool settings_flash_page_is_blank(void)
+bool settings_flash_page_is_blank(uint32_t base)
 {
-    for (uint32_t address = SETTINGS_FLASH_PAGE_BASE;
-         address < SETTINGS_FLASH_PAGE_END; address += 2u)
+    if (!journal_page_base(base)) return false;
+    for (uint32_t address = base; address < base + SETTINGS_FLASH_PAGE_BYTES; address += 2u)
         if (read16(address) != UINT16_MAX) return false;
     return true;
 }
@@ -107,25 +115,25 @@ static bool relock(void)
     return (read32(FMC_CTL0) & (FMC_CTL_UNSAFE | FMC_CTL_LK)) == FMC_CTL_LK;
 }
 
-bool settings_flash_erase_page(void)
+bool settings_flash_erase_page(uint32_t base)
 {
-    if (!wait_ready() || !unlock()) return false;
+    if (!journal_page_base(base) || !wait_ready() || !unlock()) return false;
     write32(FMC_STAT0, FMC_STAT_FLAGS);
     write32(FMC_CTL0, FMC_CTL_PER);
     bool ok = false;
     if (read32(FMC_CTL0) == FMC_CTL_PER) {
-        write32(FMC_ADDR0, SETTINGS_FLASH_PAGE_BASE);
+        write32(FMC_ADDR0, base);
         write32(FMC_CTL0, FMC_CTL_PER | FMC_CTL_START);
         ok = wait_ready() &&
             (read32(FMC_STAT0) & FMC_STAT_FLAGS) == FMC_STAT_ENDF &&
-            settings_flash_page_is_blank();
+            settings_flash_page_is_blank(base);
     }
     return relock() && ok;
 }
 
 bool settings_flash_program_halfword(uint32_t address, uint16_t value)
 {
-    if (!in_page(address) || value == UINT16_MAX || !wait_ready() ||
+    if (!in_journal(address) || value == UINT16_MAX || !wait_ready() ||
         read16(address) != UINT16_MAX || !unlock()) return false;
 
     /* Errors and completion use write-one-to-clear. Never write BUSY. */

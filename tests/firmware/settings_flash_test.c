@@ -19,15 +19,16 @@ enum {
     LOCK = 1u << 7u
 };
 
-static uint16_t page[SETTINGS_FLASH_PAGE_BYTES / 2u];
+static uint16_t flash[SETTINGS_FLASH_PAGE_BYTES];
+static uint16_t *const page = flash + SETTINGS_FLASH_PAGE_BYTES / 2u;
 static uint32_t stat, ctl, erase_address;
 static unsigned unlock_state, writes16, writes32;
 static bool busy_forever, protect, corrupt, unlock_fail;
 
 static void reset(void)
 {
-    for (unsigned i = 0u; i < SETTINGS_FLASH_PAGE_BYTES / 2u; ++i)
-        page[i] = UINT16_MAX;
+    for (unsigned i = 0u; i < SETTINGS_FLASH_PAGE_BYTES; ++i)
+        flash[i] = UINT16_MAX;
     stat = 0u;
     ctl = LOCK;
     erase_address = 0u;
@@ -59,20 +60,21 @@ void settings_flash_test_write32(uint32_t address, uint32_t value)
     }
     if (address == FMC_ADDR0) {
         assert(ctl == PER);
-        assert(value == SETTINGS_FLASH_PAGE_BASE);
+        assert(value == SETTINGS_FLASH_PAGE_BASE || value == SETTINGS_FLASH_SECOND_PAGE_BASE);
         erase_address = value;
         return;
     }
     assert(address == FMC_CTL0);
     assert((value & ((1u << 2u) | (1u << 4u) | (1u << 5u))) == 0u);
     if (value & START) {
-        assert(value == (PER | START) && erase_address == SETTINGS_FLASH_PAGE_BASE);
+        assert(value == (PER | START) && erase_address);
         if (protect) stat |= WPERR;
         else {
+            uint16_t *target = flash + (erase_address - SETTINGS_FLASH_SECOND_PAGE_BASE) / 2u;
             for (unsigned i = 0u; i < SETTINGS_FLASH_PAGE_BYTES / 2u; ++i)
-                page[i] = UINT16_MAX;
+                target[i] = UINT16_MAX;
             stat |= ENDF;
-            if (corrupt) page[0] = 0u;
+            if (corrupt) target[0] = 0u;
         }
     }
     ctl = value;
@@ -80,21 +82,21 @@ void settings_flash_test_write32(uint32_t address, uint32_t value)
 
 uint16_t settings_flash_test_read16(uint32_t address)
 {
-    assert(address >= SETTINGS_FLASH_PAGE_BASE &&
+    assert(address >= SETTINGS_FLASH_SECOND_PAGE_BASE &&
            address < SETTINGS_FLASH_PAGE_END && (address & 1u) == 0u);
-    return page[(address - SETTINGS_FLASH_PAGE_BASE) / 2u];
+    return flash[(address - SETTINGS_FLASH_SECOND_PAGE_BASE) / 2u];
 }
 
 void settings_flash_test_write16(uint32_t address, uint16_t value)
 {
     ++writes16;
-    assert(address >= SETTINGS_FLASH_PAGE_BASE &&
+    assert(address >= SETTINGS_FLASH_SECOND_PAGE_BASE &&
            address < SETTINGS_FLASH_PAGE_END && (address & 1u) == 0u);
     assert((ctl & PG) != 0u && (ctl & LOCK) == 0u);
-    unsigned index = (address - SETTINGS_FLASH_PAGE_BASE) / 2u;
+    unsigned index = (address - SETTINGS_FLASH_SECOND_PAGE_BASE) / 2u;
     if (protect) { stat |= WPERR; return; }
-    if (page[index] != UINT16_MAX) { stat |= PGERR; return; }
-    page[index] = corrupt ? (uint16_t)(value ^ 1u) : value;
+    if (flash[index] != UINT16_MAX) { stat |= PGERR; return; }
+    flash[index] = corrupt ? (uint16_t)(value ^ 1u) : value;
     stat |= ENDF;
 }
 
@@ -102,25 +104,32 @@ int main(void)
 {
     reset();
     uint16_t value = 0u;
-    assert(settings_flash_page_is_blank());
-    assert(!settings_flash_read_halfword(SETTINGS_FLASH_PAGE_BASE - 2u, &value));
+    assert(settings_flash_page_is_blank(SETTINGS_FLASH_PAGE_BASE));
+    assert(settings_flash_page_is_blank(SETTINGS_FLASH_SECOND_PAGE_BASE));
+    assert(!settings_flash_read_halfword(SETTINGS_FLASH_SECOND_PAGE_BASE - 2u, &value));
     assert(!settings_flash_read_halfword(SETTINGS_FLASH_PAGE_END, &value));
     assert(!settings_flash_read_halfword(SETTINGS_FLASH_PAGE_BASE + 1u, &value));
     assert(!settings_flash_read_halfword(SETTINGS_FLASH_PAGE_BASE, NULL));
-    assert(!settings_flash_program_halfword(SETTINGS_FLASH_PAGE_BASE - 2u, 1u));
+    assert(!settings_flash_program_halfword(SETTINGS_FLASH_SECOND_PAGE_BASE - 2u, 1u));
     assert(!settings_flash_program_halfword(SETTINGS_FLASH_PAGE_END, 1u));
     assert(!settings_flash_program_halfword(SETTINGS_FLASH_PAGE_BASE + 1u, 1u));
     assert(!settings_flash_program_halfword(SETTINGS_FLASH_PAGE_BASE, UINT16_MAX));
+    assert(!settings_flash_erase_page(SETTINGS_FLASH_SECOND_PAGE_BASE - SETTINGS_FLASH_PAGE_BYTES));
+    assert(!settings_flash_erase_page(SETTINGS_FLASH_PAGE_END));
+    assert(!settings_flash_erase_page(SETTINGS_FLASH_PAGE_BASE + 2u));
     assert(writes32 == 0u && writes16 == 0u);
 
     assert(settings_flash_program_halfword(SETTINGS_FLASH_PAGE_BASE, 0x1234u));
     assert((ctl & LOCK) != 0u && (ctl & PG) == 0u);
     assert(settings_flash_read_halfword(SETTINGS_FLASH_PAGE_BASE, &value));
-    assert(value == 0x1234u && !settings_flash_page_is_blank());
+    assert(value == 0x1234u && !settings_flash_page_is_blank(SETTINGS_FLASH_PAGE_BASE));
     assert(!settings_flash_program_halfword(SETTINGS_FLASH_PAGE_BASE, 0x0000u));
     assert(writes16 == 1u);
     assert(settings_flash_program_halfword(SETTINGS_FLASH_PAGE_END - 2u,
                                            0xABCDu));
+    assert(settings_flash_program_halfword(SETTINGS_FLASH_SECOND_PAGE_BASE, 0x5678u));
+    assert(settings_flash_erase_page(SETTINGS_FLASH_SECOND_PAGE_BASE));
+    assert(settings_flash_page_is_blank(SETTINGS_FLASH_SECOND_PAGE_BASE) && page[0] == 0x1234u);
 
     reset();
     busy_forever = true;
@@ -149,16 +158,16 @@ int main(void)
 
     reset();
     page[0] = 0u;
-    assert(settings_flash_erase_page());
-    assert(ctl == LOCK && settings_flash_page_is_blank() && writes16 == 0u);
+    assert(settings_flash_erase_page(SETTINGS_FLASH_PAGE_BASE));
+    assert(ctl == LOCK && settings_flash_page_is_blank(SETTINGS_FLASH_PAGE_BASE) && writes16 == 0u);
     page[0] = 0u;
     protect = true;
-    assert(!settings_flash_erase_page());
+    assert(!settings_flash_erase_page(SETTINGS_FLASH_PAGE_BASE));
     assert(ctl == LOCK && page[0] == 0u);
     protect = false;
     corrupt = true;
-    assert(!settings_flash_erase_page());
-    assert(ctl == LOCK && !settings_flash_page_is_blank());
+    assert(!settings_flash_erase_page(SETTINGS_FLASH_PAGE_BASE));
+    assert(ctl == LOCK && !settings_flash_page_is_blank(SETTINGS_FLASH_PAGE_BASE));
 
     puts("settings_flash_test: ok");
     return 0;
